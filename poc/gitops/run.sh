@@ -89,8 +89,8 @@ git -c advice.detachedHead=false clone -q --depth=1 --branch v0.51.0 https://git
   grep -q 'ws.StartDashboard(ctx, fmt.Sprintf("127.0.0.1:' ../local-main.go
   grep -q 'whr.Start(ctx, fmt.Sprintf("127.0.0.1' ../local-main.go
   printf '{"Replace":{"cmd/main.go":"../local-main.go"}}' > ../loopback.json
-  go build -overlay ../loopback.json -o ../controller ./cmd
-  go build -o ../scmserver ./test/scmserver/cmd
+  CGO_ENABLED=0 go build -overlay ../loopback.json -o ../controller ./cmd
+  CGO_ENABLED=0 go build -o ../scmserver ./test/scmserver/cmd
 )
 
 engine=${KIND_EXPERIMENTAL_PROVIDER:-docker}

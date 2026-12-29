@@ -79,26 +79,35 @@ def test_custom_registry_selector_changes_are_detected():
     )
 
 
-def test_env_dir_added_by_the_change_is_not_compared(tmp_path, monkeypatch):
-    """A deploy/<env>/<region> dir missing at base (new environment) is skipped
-    by the P2 comparison instead of being reported as a new pin."""
+def test_config_layers_trigger_pin_checks():
+    for path in ("config/defaults.yaml", "argocd/config/rc/demo/values.yaml"):
+        assert pins.pin_changed({"source": {"file": path}}, {"config/production/s2/us-east-1.yaml"})
+
+
+def test_source_only_base_and_new_region(tmp_path, monkeypatch):
+    """The base tree needs no tracked deploy files to compare a changed pin."""
+    import shutil
     import subprocess
 
     def git(*args):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
 
+    for rel in ("config", "argocd/config"):
+        shutil.copytree(pins.REPO_ROOT / rel, tmp_path / rel)
+    monkeypatch.setattr(pins, "REPO_ROOT", tmp_path)
     git("init", "-q")
     git("config", "user.email", "t@example.com")
     git("config", "user.name", "t")
-    old = tmp_path / "deploy" / "ephemeral" / "us-east-1"
-    old.mkdir(parents=True)
-    (old / "_merged_config.yaml").write_text("x: 1\n")
-    git("add", "-A")
+    git("add", "config")
     git("commit", "-qm", "base")
-    new = tmp_path / "deploy" / "mc-only" / "us-east-1"
-    new.mkdir(parents=True)
-    (new / "_merged_config.yaml").write_text("x: 1\n")
-
-    monkeypatch.setattr(pins, "REPO_ROOT", tmp_path)
-    assert pins.env_dir_at("HEAD", old) is True
-    assert pins.env_dir_at("HEAD", new) is False
+    (tmp_path / "config/production/s2/eu-central-1.yaml").write_text("provision_mcs: {}\n")
+    (tmp_path / "config/production/s2/us-east-1.yaml").write_text(
+        "regional_cluster:\n  zoa_lambda_image_tag: new\n"
+    )
+    old = pins.rendered_inputs(tmp_path / "base", "HEAD") / "production"
+    current = pins.rendered_inputs(tmp_path / "now") / "production"
+    pin = {"source": {"file": "config/defaults.yaml", "key": "regional_cluster.zoa_lambda_image_tag"}}
+    assert pins.previous_pin_value(pin, "HEAD", old / "us-east-1") not in (None, "new")
+    assert pins.resolve_config_pin(pin, current / "us-east-1") == "new"
+    assert (current / "eu-central-1").is_dir() and not (old / "eu-central-1").exists()
+    assert not (tmp_path / "deploy").exists()

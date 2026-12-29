@@ -14,7 +14,7 @@ from nudge import PIN, api_tag
 from pipeline import TF
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import render  # noqa: E402
+import render
 
 GLOBAL = "defaults.yaml"
 STAGE = "stage/defaults.yaml"
@@ -116,24 +116,6 @@ def change(git, repo, source, cfg, title, reset_pin=False):
     return commit(git, source, title, edits)
 
 
-def check_pins(cfg):
-    for key, layer in cfg.items():
-        if key in (GLOBAL, POLICY) or key.startswith(("ephemeral/", "mc-only/")):
-            continue
-        rc = layer.get("regional_cluster", {})
-        apps = layer.get("applications", {})
-        api = apps.get("regional-cluster", {}).get("seaplane-api", {})
-        mc = apps.get("management-cluster", {}).get("kube-applier", {})
-        if (
-            "image" in api.get("app", {})
-            or "image" in mc.get("kubeApplier", {})
-            or "platform_image" in layer
-            or "revision" in layer.get("git", {})
-            or any(k.startswith("zoa_") and "image" in k for k in rc)
-        ):
-            raise ValueError(f"Pins must be global. Check {key}")
-
-
 @lru_cache(maxsize=256)
 def runtime(git, dry):
     """Copy the source revision's runtime paths, preserving modes and vendored blobs."""
@@ -179,16 +161,6 @@ def trees(git, repo, dry, target):
         restore(repo, dry, root, "config")
         config = root / "config"
         route = render.promotion_route(config)
-        check_pins(
-            {
-                str(p.relative_to(config)): render.load_yaml(p)
-                for p in config.glob("*/*/*.yaml")
-            }
-            | {
-                str(p.relative_to(config)): render.load_yaml(p)
-                for p in config.glob("*/defaults.yaml")
-            }
-        )
         overrides = {}
         if git("ls-tree", "--name-only", dry, "--", PIN):
             tag = api_tag(json.loads(git("show", f"{dry}:{PIN}")))
@@ -207,7 +179,7 @@ def trees(git, repo, dry, target):
             render.render_deploy(
                 config,
                 root / "deploy",
-                root / "types",
+                Path(__file__).resolve().parents[2] / "argocd/config",
                 route,
                 name,
                 overrides=overrides,

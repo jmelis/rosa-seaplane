@@ -116,9 +116,9 @@ def through_secret(cluster, annotations):
     return fields
 
 
-def helm(chart, values, annotations, overlay):
+def helm(root, chart, values, annotations, overlay):
     region = annotations["aws_region"]
-    tag = values.get("apiImage", values["image"]) if chart == RC else values["image"]
+    tag = values["image"]
     settings = {
         "image": {"registry": "example.invalid", "tag": tag},
         "deployment": {"replicas": values["replicas"]},
@@ -160,7 +160,7 @@ def helm(chart, values, annotations, overlay):
             "helm",
             "template",
             release,
-            str(Path("charts") / chart),
+            str(root / chart),
             "-f",
             str(overlay),
             "-f",
@@ -177,8 +177,6 @@ def helm(chart, values, annotations, overlay):
     assert f"replicas: {values['replicas']}\n" in manifests
     image = "rosa-seaplane-api" if chart == RC else "rosa-seaplane-kube-applier"
     assert f'example.invalid/{image}:{tag}"' in manifests
-    if chart == MC and "apiImage" in values:
-        assert values["apiImage"] not in manifests
     return manifests
 
 
@@ -216,8 +214,8 @@ def pipeline(
     target = json.loads(git("show", sha + ":hydrator.metadata"))["sector"]
     members = inventory(git, sha)
     # Use only the admitted tree, including the actual RC/MC overlays and inputs.
-    root = Path("charts")
-    root.mkdir(exist_ok=True)
+    root = Path("charts") / sha
+    root.mkdir(parents=True, exist_ok=True)
     restore(repo, sha, root, RC, MC, LAB_TF, "deploy")
     program = (root / LAB_TF).read_text()
     apps = []
@@ -273,12 +271,18 @@ def pipeline(
                 api = values["seaplane-api"]
                 app = api["app"]
                 tag = app.get("image", base["seaplane-api"]["app"]["image"])["tag"]
-                replicas = api.get("deployment", {}).get("replicas", 1)
+                replicas = api.get("deployment", {}).get(
+                    "replicas", base["seaplane-api"]["deployment"]["replicas"]
+                )
                 args = app.get("args", {})
             else:
                 tag = base["kube-applier"]["kubeApplier"]["image"]["tag"]
-                replicas, args = 1, {}
+                replicas, args = (
+                    base["kube-applier"]["kubeApplier"]["deployment"]["replicas"],
+                    {},
+                )
             rendered = helm(
+                root,
                 chart,
                 {"image": tag, "replicas": replicas, "chart": 2, **args},
                 annotations,

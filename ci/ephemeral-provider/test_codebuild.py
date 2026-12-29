@@ -231,6 +231,12 @@ state_path.write_text(json.dumps(state))
         self.assertTrue(any("account-access-dynamodb-provisioning/**" in path for path in includes))
         self.assertTrue(any("account-access-dynamodb}" in path for path in includes))
 
+    def test_sector_snapshot_watches_every_admitted_commit(self):
+        for kind in ("regional", "management"):
+            result = self._run(f"DEPLOY_ROOT=deploy generate_pipeline_file_paths {kind} production us-east-1 mc01")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), ["hydrator.metadata"])
+
     def test_create_has_scope_logs_and_only_destroy_pipeline_variable(self):
         for cluster_type in ("regional", "management"):
             with self.subTest(cluster_type=cluster_type):

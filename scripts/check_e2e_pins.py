@@ -3,6 +3,8 @@
 # requires-python = ">=3.13"
 # dependencies = [
 #     "PyYAML>=6.0",
+#     "Jinja2>=3.1",
+#     "ruamel.yaml>=0.18",
 #     ]
 # ///
 """
@@ -31,11 +33,14 @@ against).
 """
 
 import argparse
+import contextlib
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -177,7 +182,8 @@ def resolve_pin_value(pin: dict[str, Any], env_dir: Path | None) -> Any:
             for layer in argocd_env_layers(env_dir):
                 overlay = load_yaml(layer)
                 try:
-                    value = dig(merged_overlay(base, overlay), source["key"])
+                    base = merged_overlay(base, overlay)
+                    value = dig(base, source["key"])
                 except KeyError:
                     pass
         return value
@@ -248,19 +254,24 @@ def git_merge_base_with_default() -> str | None:
     return None
 
 
-def env_dir_at(base: str, env_dir: Path) -> bool:
-    """Whether a rendered deploy/<env>/<region> dir already exists at base.
+def rendered_inputs(out: Path, base: str | None = None) -> Path:
+    """Render a clean local preview from source. Never execute a base revision's scripts."""
+    import render
 
-    A dir added by the change (a new environment or region) carries values it
-    inherits from config; it neither adds nor bumps a pin, so P2 skips it.
-    Its values are still format-checked per env (P1).
-    """
-    rel = env_dir.relative_to(REPO_ROOT).as_posix() + "/_merged_config.yaml"
-    probe = subprocess.run(
-        ["git", "cat-file", "-e", f"{base}:{rel}"],
-        cwd=REPO_ROOT, capture_output=True, text=True,
-    )
-    return probe.returncode == 0
+    config = REPO_ROOT / "config"
+    if base:
+        snapshot = out / "source"
+        snapshot.mkdir(parents=True)
+        archive = subprocess.check_output(["git", "archive", base, "config"], cwd=REPO_ROOT)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+            files.extractall(snapshot, filter="data")
+        config = snapshot / "config"
+    route = render.promotion_route(config) if (config / "promotion.yaml").exists() else {}
+    deploy = out / "deploy"
+    with contextlib.redirect_stdout(io.StringIO()):
+        if render.render_deploy(config, deploy, REPO_ROOT / "argocd/config", route):
+            raise ValueError(f"Unable to render {base or 'current'} inputs")
+    return deploy
 
 
 def changed_files(base: str) -> set[str]:
@@ -284,6 +295,8 @@ def pin_changed(
         # their selector in the base registry when the registry itself changes.
         return True
     source = pin.get("source", {})
+    if any(p.startswith("config/") for p in changed):
+        return True
     if source.get("file", "").startswith("argocd/"):
         # Any env overlay layer can change the effective value.
         if any(p.startswith("deploy/") and "argocd-values-" in p for p in changed):
@@ -332,8 +345,12 @@ def main() -> int:
         fail("registry has no suites")
         return 1
 
-    # Enumerate rendered env/region dirs (P1 resolution targets).
-    deploy = REPO_ROOT / "deploy"
+    with tempfile.TemporaryDirectory(prefix="pin-inputs-") as work:
+        return check_suites(args, suites, Path(work))
+
+
+def check_suites(args, suites, work):
+    deploy = rendered_inputs(work / "current")
     env_dirs: list[Path] = sorted(
         p for p in deploy.glob("*/*") if (p / "_merged_config.yaml").is_file()
     )
@@ -357,6 +374,7 @@ def main() -> int:
         # can produce spurious failures the caller asked to skip.
         base = None
     changed = changed_files(base) if base else set()
+    prior_deploy = rendered_inputs(work / "base", base) if base else None
     registry_path = REGISTRY_FILE_REL
     try:
         if base and args.registry.resolve() != DEFAULT_REGISTRY.resolve():
@@ -415,29 +433,18 @@ def main() -> int:
                 if old_val != new_val:
                     bumped[p["name"]] = {"pin": p, "old": old_val, "new": new_val}
                 continue
-            if p["source"]["file"].startswith("config/"):
-                for env_dir in env_dirs:
-                    if old_pin and not env_dir_at(base, env_dir):
-                        continue  # env/region added by this change: nothing to compare
-                    old_val = previous_pin_value(old_pin, base, env_dir) if old_pin else None
-                    try:
-                        new_val = resolve_config_pin(p, env_dir)
-                    except (KeyError, FileNotFoundError):
-                        new_val = None
-                    if old_val != new_val:
-                        bumped[p["name"]] = {"pin": p, "old": old_val, "new": new_val}
-                        break  # one bumped env is enough — later envs cannot erase it
-            else:
-                # ArgoCD pins: raw-to-raw comparison (base file vs HEAD file,
-                # no overlay asymmetry); ancestry uses the resolved new value.
-                old_val = previous_pin_value(old_pin, base) if old_pin else None
+            for env_dir in env_dirs:
+                previous_dir = prior_deploy / env_dir.relative_to(deploy)
+                if old_pin and not (previous_dir / "_merged_config.yaml").is_file():
+                    continue  # This region did not exist in the base environment.
+                old_val = previous_pin_value(old_pin, base, previous_dir)
                 try:
-                    new_raw = current_raw_pin_value(p)
-                    new_val = resolve_config_pin(p, env_dirs[0])
-                except (KeyError, FileNotFoundError, RuntimeError):
-                    new_raw, new_val = None, None
-                if old_val != new_raw:
+                    new_val = resolve_config_pin(p, env_dir)
+                except (KeyError, FileNotFoundError):
+                    new_val = None
+                if old_val != new_val:
                     bumped[p["name"]] = {"pin": p, "old": old_val, "new": new_val}
+                    break
         if not bumped:
             continue
 
@@ -496,22 +503,8 @@ def main() -> int:
     return 0
 
 
-def current_raw_pin_value(pin: dict) -> Any:
-    """Resolve a pin's raw source-file value at HEAD (no env overlays) —
-    the symmetric counterpart to previous_pin_value for ArgoCD pins."""
-    source = pin["source"]
-    content = run(["git", "show", f"HEAD:{source['file']}"])
-    data = yaml.safe_load(content) or {}
-    return dig(data, source["key"])
-
-
 def previous_pin_value(pin: dict | None, base: str, env_dir: Path | None = None) -> Any:
-    """Resolve a pin's value at the base commit, through the SAME
-    resolution pipeline as the new value, so the P2 comparison is symmetric:
-    - config/ pins: rendered merged config at base (per env)
-    - argocd/ pins: raw values file at base (compared raw-to-raw at HEAD)
-    - inline refs: the ref itself
-    """
+    """Read the base revision with the overlays rendered for that revision."""
     if pin is None:
         return None
     source = pin.get("source", {})
@@ -519,16 +512,12 @@ def previous_pin_value(pin: dict | None, base: str, env_dir: Path | None = None)
         return pin["ref"]
     try:
         if env_dir is not None and source["file"].startswith("config/"):
-            # git resolves paths after BASE: inside the commit tree, so the
-            # path must be repository-relative POSIX — env_dir is absolute
-            # (derived from REPO_ROOT) and would never match.
-            merged_path = env_dir.relative_to(REPO_ROOT).as_posix() \
-                + "/_merged_config.yaml"
-            content = run(["git", "show", f"{base}:{merged_path}"])
-            data = yaml.safe_load(content) or {}
-            return dig(data, source["key"])
+            return dig(load_yaml(env_dir / "_merged_config.yaml"), source["key"])
         content = run(["git", "show", f"{base}:{source['file']}"])
         data = yaml.safe_load(content) or {}
+        if env_dir is not None and source["file"].startswith("argocd/"):
+            for layer in argocd_env_layers(env_dir):
+                data = merged_overlay(data, load_yaml(layer))
         return dig(data, source["key"])
     except (KeyError, RuntimeError, yaml.YAMLError) as exc:
         warn(f"cannot resolve previous value for {pin.get('name', '?')}: {exc}")

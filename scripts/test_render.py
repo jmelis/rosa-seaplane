@@ -3632,7 +3632,7 @@ def _regional_values(tmp_path, env, overrides=None, eph_prefix="", region="us-ea
         defaults,
         {env: {
             "defaults": deep_merge(env_defaults, overrides or {}),
-            "regions": {region: load_yaml(PROJECT_ROOT / "config" / env / f"{region}.yaml")},
+            "regions": {region: load_yaml(PROJECT_ROOT / "config" / env / ("main" if env in ("integration", "stage") else "") / f"{region}.yaml")},
         }},
         eph_prefix,
     )
@@ -4265,6 +4265,129 @@ printf 'result|%s|%s\\n' "$TF_VAR_account_access_table_arn" "$TF_VAR_region"
         assert result.returncode == 0, result.stderr
         assert f"account-access-dynamodb/{environment_id}.tfstate" in events[0]
         assert result.stdout.splitlines()[-1] == f"result|arn:aws:dynamodb:us-west-2:111111111111:table/{environment_id}-account-access|us-east-1"
+
+
+
+class TestSectorLayout:
+    @pytest.fixture
+    def source(self, tmp_path):
+        return shutil.copytree(PROJECT_ROOT / "config", tmp_path / "config")
+
+    def snapshot(self, source, out, target="production/s2"):
+        from render import promotion_route, render_deploy
+
+        return render_deploy(source, out, REAL_ARGOCD_CONFIG_DIR, promotion_route(source), target)
+
+    def test_isolated_sector(self, source, tmp_path):
+        from render import promotion_route
+
+        assert list(promotion_route(source)) == [
+            "integration/main", "stage/main", "production/s1", "production/s2",
+        ]
+        for name, members in (
+            ("integration/main", {"us-east-1"}),
+            ("stage/main", {"us-east-1"}),
+            ("production/s1", {"eu-west-1"}),
+            ("production/s2", {"us-east-1", "us-west-2"}),
+        ):
+            out = tmp_path / "preview" / name / "deploy"
+            assert self.snapshot(source, out, name) == 0
+            assert {p.name for p in out.iterdir()} == members | {"region-definitions.json"}
+            inventory = json.loads((out / "region-definitions.json").read_text())
+            assert set(inventory) == members
+            for region, entry in inventory.items():
+                assert entry["environment"] == name.split("/")[0]
+                root = out / region
+                assert not (root / "_merged_config.yaml").exists()
+                for kind in ("regional-cluster", "management-cluster"):
+                    bootstrap = (root / f"argocd-bootstrap-{kind}/applicationset.yaml").read_text()
+                    assert "$values/deploy/{{ .metadata.labels.region_deployment }}/" in bootstrap
+                    assert (root / f"argocd-values-{kind}.yaml").is_file()
+                for unit in ["regional-cluster", *(f"management-cluster-{mc}" for mc in entry["management_clusters"])]:
+                    inputs = json.loads((root / f"pipeline-{unit}-inputs/terraform.json").read_text())
+                    assert inputs["region"] == region
+                    assert inputs["environment"] == entry["environment"]
+            with pytest.raises(ValueError, match="empty output"):
+                self.snapshot(source, out, name)
+
+    def test_transfer_preserves_identity_and_changes_defaults(self, source, tmp_path):
+        region = "us-west-2"
+        before, after = tmp_path / "before", tmp_path / "after"
+        self.snapshot(source, before)
+        filename = f"{region}.yaml"
+        (source / "production/s2" / filename).rename(source / "production/s1" / filename)
+        self.snapshot(source, after, "production/s1")
+        for path in (before / region).glob("pipeline-*-inputs/*.json"):
+            assert path.read_bytes() == (after / path.relative_to(before)).read_bytes()
+        def count(root):
+            values = load_yaml(root / region / "argocd-values-regional-cluster.yaml")
+            return values["seaplane-api"]["deployment"]["replicas"]
+        assert (count(before), count(after)) == (4, 3)
+
+    @pytest.mark.parametrize("error", ["duplicate", "unlisted", "missing", "empty", "last", "flat", "region-list"])
+    def test_invalid_membership(self, source, tmp_path, error):
+        policy = load_yaml(source / "promotion.yaml")
+        targets = policy["targets"]
+        if error == "duplicate":
+            (source / "production/s1/us-east-1.yaml").write_text("{}")
+        elif error == "unlisted":
+            targets.pop()
+        elif error == "missing":
+            targets.insert(1, {"name": "integration/typo", "gates": {"soakMinutes": 5}})
+        elif error == "empty":
+            (source / "production/s1/eu-west-1.yaml").unlink()
+        elif error == "last":
+            targets[-2:] = reversed(targets[-2:])
+        elif error == "flat":
+            (source / "production/us-east-2.yaml").write_text("{}")
+        else:
+            targets[0]["regions"] = ["us-east-1"]
+        (source / "promotion.yaml").write_text(yaml.safe_dump(policy))
+        with pytest.raises(ValueError):
+            self.snapshot(source, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    def test_custom_cluster_names_match_inventory(self, source, tmp_path):
+        (source / "production/s2/us-west-2.yaml").write_text(
+            'cluster_naming:\n  mc_pattern: "custom-{mc_key}"\nprovision_mcs:\n  mc01: {}\n'
+        )
+        out = tmp_path / "out"
+        self.snapshot(source, out)
+        inventory = json.loads((out / "region-definitions.json").read_text())
+        assert inventory["us-west-2"]["management_clusters"] == ["custom-mc01"]
+        assert (out / "us-west-2/pipeline-management-cluster-custom-mc01-inputs/terraform.json").exists()
+
+    def test_rejects_sector_pins(self, source, tmp_path):
+        (source / "production/s2/defaults.yaml").write_text("git:\n  revision: main\n")
+        with pytest.raises(ValueError, match="Pins must be global"):
+            self.snapshot(source, tmp_path / "out")
+
+    @pytest.mark.parametrize("kind", ["regional", "management"])
+    def test_sector_buildspec_path_resolution(self, source, tmp_path, kind):
+        self.snapshot(source, tmp_path / "deploy")
+        (tmp_path / "hydrator.metadata").write_text(json.dumps({"sector": "environment/production/s2"}))
+        (tmp_path / "scripts").symlink_to(PROJECT_ROOT / "scripts")
+        buildspec = load_yaml(PROJECT_ROOT / f"terraform/config/codebuild-{kind}-cluster/buildspec-combined.yml")
+        # Only the revision-selection command runs. No worker or AWS call.
+        script = buildspec["phases"]["build"]["commands"][0] + """
+source scripts/pipeline-common/lib.sh
+test "$PINNED_REVISION" = "$CODEBUILD_RESOLVED_SOURCE_VERSION"
+file=$(config_path_for_mode "$MODE")
+test -f "$file" && test -f "$(provisioner_config_path)"
+echo "$file"
+"""
+        env = dict(PATH=os.environ["PATH"], ENVIRONMENT="production", TARGET_REGION="us-west-2",
+                   MANAGEMENT_ID="mc01", GITHUB_BRANCH="environment/production/s2",
+                   CODEBUILD_RESOLVED_SOURCE_VERSION="a"*40, MODE=kind)
+        def resolve(**updates):
+            return subprocess.run(["bash", "-ec", script], env=env | updates, cwd=tmp_path, text=True, capture_output=True)
+        result = resolve()
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(f"deploy/us-west-2/pipeline-{kind}-cluster")
+        assert resolve(TARGET_REGION="eu-west-1").returncode != 0
+        assert resolve(GITHUB_BRANCH="environment/production/s1").returncode != 0
+        assert resolve(ENVIRONMENT="stage").returncode != 0
+        assert resolve(CODEBUILD_RESOLVED_SOURCE_VERSION="main").returncode != 0
 
 
 if __name__ == "__main__":

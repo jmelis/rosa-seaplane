@@ -272,12 +272,19 @@ generate_pipeline_file_paths() {
     local region_deployment="$3"
     local cluster_id="${4:-}"
 
+    # Every admitted sector revision must reach every member, including
+    # chart-only changes and changes scoped to a sibling region.
+    if [[ ${DEPLOY_ROOT:-} == deploy ]]; then
+        echo '["hydrator.metadata"]'
+        return
+    fi
+
     if [ "$cluster_type" = "regional" ]; then
         jq -n \
-            --arg root "${DEPLOY_ROOT:-deploy/$env}" \
+            --arg env "$env" \
             --arg region "$region_deployment" \
             '[
-                ($root + "/" + $region + "/{pipeline-regional-cluster-inputs/**,argocd-values-regional-cluster.yaml,argocd-bootstrap-regional-cluster/**}"),
+                ("deploy/" + $env + "/" + $region + "/{pipeline-regional-cluster-inputs/**,argocd-values-regional-cluster.yaml,argocd-bootstrap-regional-cluster/**}"),
                 "scripts/{pipeline-common/**,buildspec/bootstrap-argocd-rc.sh,buildspec/provision-cluster.sh,buildspec/provision-infra-rc.sh,buildspec/wait-for-regional-api.sh}",
                 "terraform/config/{codebuild-regional-cluster/buildspec-combined.yml,regional-cluster/**,account-access-dynamodb-provisioning/**}",
                 "terraform/modules/{vpc,eks-cluster,ecs-bootstrap,bastion,api-gateway,sre-ui-alb,rhobs-api-gateway,dns-zone-operator,authz,zoa,zoa-lambda}/**",
@@ -286,11 +293,11 @@ generate_pipeline_file_paths() {
             ]'
     elif [ "$cluster_type" = "management" ]; then
         jq -n \
-            --arg root "${DEPLOY_ROOT:-deploy/$env}" \
+            --arg env "$env" \
             --arg region "$region_deployment" \
             --arg mc_id "$cluster_id" \
             '[
-                ($root + "/" + $region + "/{pipeline-management-cluster-" + $mc_id + "-inputs/**,argocd-values-management-cluster.yaml,argocd-bootstrap-management-cluster/**}"),
+                ("deploy/" + $env + "/" + $region + "/{pipeline-management-cluster-" + $mc_id + "-inputs/**,argocd-values-management-cluster.yaml,argocd-bootstrap-management-cluster/**}"),
                 "scripts/{pipeline-common/**,buildspec/bootstrap-argocd-mc.sh,buildspec/provision-cluster.sh,buildspec/provision-infra-mc.sh,buildspec/provision-kube-applier-dynamodb.sh,buildspec/provision-mc-zoa-target-ssm.sh,buildspec/register.sh}",
                 "terraform/config/{codebuild-management-cluster/buildspec-combined.yml,management-cluster/**,kube-applier-dynamodb-provisioning/**,mc-zoa-target-ssm-provisioning/**}",
                 "terraform/modules/{vpc,eks-cluster,ecs-bootstrap,bastion,zoa-lambda,dns-pod-identity,hypershift-oidc,prometheus-remote-write,loki-log-forwarder,cloudwatch-exporter,grafana-cloudwatch-logs,kube-applier,kube-applier-dynamodb}/**"
@@ -766,6 +773,7 @@ run_cluster_action() {
     done
 
     [ -n "$config_path" ] || { echo "ERROR: --config is required" >&2; return 2; }
+    DEPLOY_ROOT=$(deploy_root "$ENVIRONMENT" "$region_deployment") || return 2
     validate_environment || return 2
 
     case "$action" in
@@ -794,7 +802,6 @@ run_cluster_action() {
 
 ENVIRONMENT="${ENVIRONMENT:-${TARGET_ENVIRONMENT:-staging}}"
 source "$(dirname "${BASH_SOURCE[0]}")/pipeline-common/deploy.sh"
-DEPLOY_ROOT=$(deploy_root "$ENVIRONMENT" "${BOOTSTRAP_REGION:-}")
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
@@ -819,13 +826,15 @@ fi
 # ──────────────────────────────────────────────────────────────────────────────
 
 # Validate environment
+DEPLOY_ROOT=$(deploy_root "$ENVIRONMENT" "${BOOTSTRAP_REGION:-}")
 validate_environment
 
 # Detect TF state region
 init_central_state
 TF_STATE_REGION=""
-if [ -d "${DEPLOY_ROOT}" ]; then
-    FIRST_REGIONAL_JSON=$(find "${DEPLOY_ROOT}" -name "regional-cluster.json" -path "*/pipeline-provisioner-inputs/*" -type f | head -n 1)
+input_root="$DEPLOY_ROOT${BOOTSTRAP_REGION:+/$BOOTSTRAP_REGION}"
+if [ -d "$input_root" ]; then
+    FIRST_REGIONAL_JSON=$(find "$input_root" -name "regional-cluster.json" -path "*/pipeline-provisioner-inputs/*" -type f | head -n 1)
     if [ -n "$FIRST_REGIONAL_JSON" ]; then
         TF_STATE_REGION=$(jq -r '.tf_state_region // empty' "$FIRST_REGIONAL_JSON" 2>/dev/null || echo "")
     fi
@@ -872,7 +881,6 @@ if [ ! -d "${DEPLOY_ROOT}" ]; then
     echo "ERROR: Environment directory does not exist: ${DEPLOY_ROOT}" >&2
     exit 1
 fi
-
 
 if [ ${#region_dirs[@]} -eq 0 ]; then
     echo "ERROR: No region directories found in ${DEPLOY_ROOT}/" >&2

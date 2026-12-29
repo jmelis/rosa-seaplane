@@ -4,8 +4,8 @@
     "aws_region": "{{ region }}",
     "environment": "{{ environment }}",
     "management_clusters": [
-{%- for mc_key in region_configs[region].get("provision_mcs", {}) %}
-      "{% if eph_prefix %}{{ eph_prefix }}-{% endif %}{{ mc_key }}"{{ "," if not loop.last }}
+{%- for mc_key in region_mcs[region] | sort %}
+      "{{ mc_key }}"{{ "," if not loop.last }}
 {%- endfor %}
     ],
     "name": "{{ environment }}"

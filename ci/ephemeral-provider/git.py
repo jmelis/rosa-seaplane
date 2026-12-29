@@ -367,10 +367,25 @@ class GitManager:
                 f"render.py failed (exit {result.returncode})\n"
                 f"stdout: {result.stdout}\nstderr: {result.stderr}"
             )
-        # These flat profiles are consumed directly from the ephemeral branch.
+        # Only stage generated inputs, never the entire ignored directory.
         for profile in ("ephemeral", "mc-only"):
-            if (self.work_dir / "deploy" / profile).is_dir():
-                self._run_git("add", "-f", "--", f"deploy/{profile}")
+            root = self.work_dir / "deploy" / profile
+            inventory = root / "region-definitions.json"
+            if not inventory.is_file():
+                continue
+            files = [inventory]
+            for region, entry in json.loads(inventory.read_text()).items():
+                directory = root / region
+                for kind in ("regional-cluster", "management-cluster"):
+                    files.append(directory / f"argocd-values-{kind}.yaml")
+                    files.append(directory / f"argocd-bootstrap-{kind}/applicationset.yaml")
+                files.append(directory / "pipeline-provisioner-inputs/terraform.json")
+                for unit in ["regional-cluster", *(
+                    f"management-cluster-{mc}" for mc in entry["management_clusters"]
+                )]:
+                    files.append(directory / f"pipeline-provisioner-inputs/{unit}.json")
+                    files.append(directory / f"pipeline-{unit}-inputs/terraform.json")
+            self._run_git("add", "-f", "--", *(str(path.relative_to(self.work_dir)) for path in files))
         return self.push(
             message,
             force=force,

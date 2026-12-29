@@ -216,6 +216,23 @@ def discover_regions(env_dir: Path) -> list[str]:
     return sorted(f.stem for f in env_dir.glob("*.yaml") if f.name != "defaults.yaml")
 
 
+def check_sector_pins(cfg):
+    """Prevent standing targets from overriding shared application and infrastructure pins."""
+    for key, layer in cfg.items():
+        rc = layer.get("regional_cluster", {})
+        apps = layer.get("applications", {})
+        api = apps.get("regional-cluster", {}).get("seaplane-api", {})
+        mc = apps.get("management-cluster", {}).get("kube-applier", {})
+        if (
+            "image" in api.get("app", {})
+            or "image" in apps.get("regional-cluster", {}).get("seaplane-operator", {})
+            or "image" in mc.get("kubeApplier", {})
+            or "platform_image" in layer
+            or "revision" in layer.get("git", {})
+            or any(k.startswith("zoa_") and "image" in k for k in rc)
+        ):
+            raise ValueError(f"Pins must be global. Check {key}")
+
 
 def promotion_route(config_dir: Path) -> dict[str, dict]:
     """The filesystem defines membership. Policy orders all standing sectors."""
@@ -241,19 +258,27 @@ def promotion_route(config_dir: Path) -> dict[str, dict]:
         raise ValueError("At most one manual gate is allowed")
     owners = {}
     found = set()
-    for env in discover_environments(config_dir):
-        root = config_dir / env
+    for root in sorted(config_dir.iterdir()):
+        if not root.is_dir() or root.name == "templates" or root.name.startswith("."):
+            continue
+        env = root.name
+        if not (root / "defaults.yaml").is_file():
+            raise ValueError(f"Missing environment defaults: {env}")
         if is_ephemeral_env(env, load_yaml(root / "defaults.yaml").get("inherits")):
             continue
-        if discover_regions(root):
+        check_sector_pins({f"{env}/defaults.yaml": load_yaml(root / "defaults.yaml")})
+        if discover_regions(root) or list(root.glob("*.yml")):
             raise ValueError(f"Standing regions must be inside a sector: {root}")
         for folder in sorted(root.iterdir()):
             if not folder.is_dir() or folder.name.startswith("."):
                 continue
             name = f"{env}/{folder.name}"
+            if any(f.is_dir() or f.suffix == ".yml" or f.is_symlink() for f in folder.iterdir()):
+                raise ValueError(f"Expected direct region YAML files in {name}")
             regions = discover_regions(folder)
             if not regions:
                 raise ValueError(f"Empty sector: {name}")
+            check_sector_pins({str(p.relative_to(config_dir)): load_yaml(p) for p in folder.glob("*.yaml")})
             found.add(name)
             for region in regions:
                 if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", region):
@@ -544,9 +569,9 @@ CONTEXT_VARS = {
     "zoa_access_trusted_assumer_role_name_suffixes",
     "management_clusters",
     "cluster_type",
-    "application_values", "region_configs", "eph_prefix",
+    "application_values", "region_configs", "region_mcs", "eph_prefix",
     "mc_key", "region",
-    "pinned", "mc_account_ids", "ci", "sector_snapshot",
+    "pinned", "mc_account_ids", "ci", "include_environment_dir",
 }
 
 _DOC_RE = re.compile(r"^\s*#\s*(?:#\s*)?@doc\s+(\S+)\s+(.+)$", re.MULTILINE)
@@ -837,6 +862,8 @@ def main() -> int:
         return 1
 
     route = promotion_route(config_dir) if (config_dir / "promotion.yaml").exists() else {}
+    if not route and any(p.parent.parent.name != "templates" for p in config_dir.glob("*/*/*.yaml")):
+        parser.error("Standing sectors require config/promotion.yaml")
     if args.list_targets:
         print(*route, sep="\n")
         return 0
@@ -864,10 +891,12 @@ def render_deploy(config_dir, deploy_dir, argocd_config_dir, route, target=None,
         print("Error: No environments found in config/", file=sys.stderr)
         return 1
 
-    cluster_types = ["management-cluster", "regional-cluster"] if target else sorted(
+    cluster_types = sorted(
         d.name for d in argocd_config_dir.iterdir()
         if d.is_dir() and not d.name.startswith(".") and d.name.endswith("cluster")
     )
+    if target and not cluster_types:
+        raise ValueError("No Argo CD cluster types found")
     global_defaults = deep_merge(load_yaml(config_dir / "defaults.yaml"), overrides or {})
     if not target:
         global_defaults_ruamel = load_yaml_ruamel(config_dir / "defaults.yaml")
@@ -931,17 +960,12 @@ def render_deploy(config_dir, deploy_dir, argocd_config_dir, route, target=None,
                 _ruamel.dump(diagnostic, f)
             print(f"  [OK] {config_output}")
 
-        # Region definitions (env-level) — constructed by template
-        render_file(templates_dir, "region-definitions.json",
-                    {"region_configs": region_configs, "environment": env_name, "eph_prefix": eph_prefix},
-                    env_output / "region-definitions.json")
-
         # -- Stage 2: Feed merged config to templates → output files ----
         for region in regions:
             merged = region_configs[region]
             ctx = build_context(merged, env_name, region, eph_prefix,
                                 ephemeral=is_ephemeral_env(env_name, base_env))
-            ctx["sector_snapshot"] = bool(target)
+            ctx["include_environment_dir"] = not target
             mc_list = build_mc_list(ctx, merged, eph_prefix)
             validate_cluster_topology(merged, ctx, mc_list, env_name, region)
             ctx["management_clusters"] = mc_list
@@ -969,6 +993,11 @@ def render_deploy(config_dir, deploy_dir, argocd_config_dir, route, target=None,
                 render_file(templates_dir, "pipeline-provisioner-inputs/management-cluster.json", mc_ctx, out_dir / "pipeline-provisioner-inputs" / f"management-cluster-{mc_id}.json")
                 render_file(templates_dir, "pipeline-management-cluster-inputs/terraform.json", mc_ctx, out_dir / f"pipeline-management-cluster-{mc_id}-inputs" / "terraform.json")
 
+        # Use the same resolved MC names as the generated pipeline inputs.
+        render_file(templates_dir, "region-definitions.json",
+                    {"region_configs": region_configs, "environment": env_name,
+                     "eph_prefix": eph_prefix, "region_mcs": env_region_mcs[env_name]},
+                    env_output / "region-definitions.json")
         print()
 
     if not target:

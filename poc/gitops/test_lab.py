@@ -30,7 +30,7 @@ class RenderTest(unittest.TestCase):
                 },
             ):
                 with self.subTest(key=name), self.assertRaises(ValueError):
-                    layout.check_pins({name: value})
+                    layout.render.check_sector_pins({name: value})
 
 
 class SoakTest(unittest.TestCase):

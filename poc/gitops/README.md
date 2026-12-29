@@ -2,9 +2,24 @@
 
 Run [GitOps Promoter v0.51.0](https://github.com/argoproj-labs/gitops-promoter/tree/v0.51.0) on a disposable kind cluster with the project's GitHub test server. The controller opens PRs, evaluates signals and changes labels. A separate [Tide simulation](tide.py) performs the merges on that local server. **This runner never writes to GitHub or AWS and never installs a ROSA workload.**
 
+## Inspect a sector
+
+Use the [source configuration](../../config/README.md) on `gitops-poc-main`. This branch has no tracked `deploy/`. The directories determine membership. [promotion.yaml](../../config/promotion.yaml) supplies the order, e2e selection, simulated soak minutes and optional approval. The normal route has no manual gate. The production data in this fork is synthetic.
+
+```bash
+uv run scripts/render.py --list-targets
+out=$(mktemp -d)
+uv run scripts/render.py --target production/s2 --out "$out/deploy"
+cat "$out/deploy/region-definitions.json"
+```
+
+The lab builds a fresh tree for each sector. For example, `environment/production/s2` and its proposal branch `environment/production/s2-next` contain `deploy/us-east-1/` and `deploy/us-west-2/`. Region inputs retain their environment and cluster IDs. Each target has its own `deploy/region-definitions.json` and a `hydrator.metadata` file with the sector and source SHA. Terraform, Argo CD charts and runtime scripts come from that same source commit. The builder excludes the source configuration, local diagnostics and other sectors.
+
+The simulator runs against a disposable local copy. Any branches published on the fork are examples for inspection. Leave them disconnected from real infrastructure. Real multi-region central account IAM and Terraform ownership, external inventory consumers, and a production handoff controller remain outside the experiment.
+
 ## Try the dashboard
 
-Start in a full checkout of the `gitops-poc-main` branch. Use Bash, Python 3.10+, Git, Go 1.27 or toolchain auto-download, Terraform 1.5+, Helm, OpenSSL, curl, kubectl, kind and running Podman or Docker. The dashboard also needs Node.js, npm and an amd64 or arm64 kind node. The first run downloads pinned Promoter source, Go modules, the kind node image and, for the dashboard, UI dependencies and the extension API image. Allow time for compilation. The runner needs loopback ports 3333, 19000 and 19001. The dashboard adds 8080. Run one experiment at a time.
+Start in a full checkout of the `gitops-poc-main` branch. Use Bash, uv with Python 3.13+, Git, Go 1.27 or toolchain auto-download, Terraform 1.5+, Helm, OpenSSL, curl, kubectl, kind and running Podman or Docker. The dashboard also needs Node.js, npm and an amd64 or arm64 kind node. The first run downloads pinned Promoter source, Go modules, the kind node image and, for the dashboard, UI dependencies and the extension API image. Allow time for compilation. The runner needs loopback ports 3333, 19000 and 19001. The dashboard adds 8080. Run one experiment at a time.
 
 ```bash
 # Omit this export for Docker.
@@ -37,33 +52,33 @@ Omit `--approval` to exercise fully automatic promotion. Both `--api` and `--fro
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--from-api ../rosa-seaplane-api`   | Read the trusted sibling repo's local `gitops-poc-main` merge commit, build the API and submit a simulated Konflux nudge.                                                                                                                 |
 | `--api`                             | Replay the recorded digest nudge, skipping compilation of the API.                                                                                                                                                                        |
-| `--replay`                          | Replay the original fixture history, including a stage-only update. With no arguments, create equivalent temporary changes.                                                                                                               |
+| `--replay`                          | Replay the original image, chart and stage replica changes on the new YAML tree. With no arguments, create equivalent temporary changes.                                                                                                  |
 | `--overlap`                         | Exercise approval, replacement, interrupted soak, hold, force and roll-forward recovery.                                                                                                                                                  |
 | `--suite`                           | Test the image with a real chart edit, isolated chart and Terraform edits, an output through a Secret, a Terraform pin, tooling, values, failure isolation and region membership.                                                         |
 | `--scale`                           | Process 24 inputs representing hourly changes. Integration takes every input. An explicit release window sends each third revision through all remaining sectors. Expect 64 local promotion PRs and 728 member observations.              |
 | `--busy`                            | Inject hourly source changes for a simulated day while other sectors are being measured. The next available receiver takes the latest qualified predecessor. Assert ordering, batching, progress and eventual convergence at revision 24. |
 
-Add `--dashboard` to any run. Add `--step` in an interactive terminal for inspection pauses where provided. The scale tests have no approval prompts. For quick offline checks, run `python3 -B -m unittest discover -s poc/gitops`. A scenario failure exits nonzero. Read the `MERGE` lines in order. PR numbers follow opening order, which can differ from merge order.
+Add `--dashboard` to any run. Add `--step` in an interactive terminal for inspection pauses where provided. The scale tests have no approval prompts. For quick offline checks, run `uv run --no-project --python ">=3.13" --with PyYAML --with Jinja2 --with ruamel.yaml python -B -m unittest discover -s poc/gitops`. A scenario failure exits nonzero. Read the `MERGE` lines in order. PR numbers follow opening order, which can differ from merge order.
 
 ## What makes a PR eligible
 
-The [strategy](strategy.yaml) sets `autoMerge: false` everywhere. Promoter's `DependentsSuccessfulCommitStatus` checks sector order. Each sector proposal requires `ordered` and `policy` on its head. Only a complete green set earns `lgtm` and `approved` labels. The merge worker checks the source and destination, author, recorded base, current head, Promoter status and test SCM checks before requesting a merge by SHA. The test server also requires both checks. A configured approval belongs to a source, sector, exact head and tree. The approval budget is one per source revision in this simulation. A hold blocks its target until release.
+The runner fills the [strategy](strategy.yaml) from the ordered route and sets `autoMerge: false` for every sector. Promoter's `DependentsSuccessfulCommitStatus` checks sector order. Each sector proposal requires `ordered` and `policy` on its head. Only a complete green set earns `lgtm` and `approved` labels. The merge worker checks the source and destination, author, recorded base, current head, Promoter status and test SCM checks before requesting a merge by SHA. The test server also requires both checks. A configured approval belongs to a source, sector, exact head and tree. The approval budget is one per source revision in this simulation. A hold blocks its target until release.
 
 For an emergency, the worker still checks the head and forward ancestry. It temporarily removes required statuses for that one branch **inside the disposable test server** and restores them in a `finally` block. This demonstrates the effect of force. A production authorization mechanism, Prow jobs, real Tide queues and branch protection administration are outside this experiment.
 
-| Sector         | What must pass before moving onward                                                                                                              |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| integration/s1 | All expected members at the sector commit, Argo CD health, simulated Prometheus health, soak and e2e. Missing, stale and failed e2e block stage. |
-| stage/s1       | Same checks. A Degraded Application and then a simulated alert each block production.                                                            |
-| production/s1  | Deployment, Argo CD health, simulated Prometheus health and soak. The failure experiment keeps one MC behind while siblings advance.             |
-| production/s2  | Final convergence of both regions including us-east-1. The suite also fails one region independently.                                            |
+| Sector           | What must pass before moving onward                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| integration/main | All expected members at the sector commit, Argo CD health, simulated Prometheus health, soak and e2e. Missing, stale and failed e2e block stage. |
+| stage/main       | Same checks. A Degraded Application and then a simulated alert each block production.                                                            |
+| production/s1    | Deployment, Argo CD health, simulated Prometheus health and soak. The failure experiment keeps one MC behind while siblings advance.             |
+| production/s2    | Final convergence of both regions including us-east-1. The suite also fails one region independently.                                            |
 
 Both scale modes use four production sectors of ten regions each, one RC and one MC per production region. The final sector contains us-east-1. Each real PR and set of checks is recorded on the local SCM. `--busy` uses virtual minutes, 20 minutes for deployment and 30 minutes for integration checks or 120 minutes for downstream checks. It serializes controller operations at each simulated event. These experiments do not measure hosted GitHub throttling or production throughput.
 
 ## What the simulation actually builds
 
 - [The API builder](nudge.py) compiles Linux amd64 and arm64 binaries and creates a scratch OCI index with the source revision and title. The nudge changes only `poc/gitops/api-pin.json`. Repeating the same merge restores the prior pin in the temporary repo while retaining later Seaplane changes. Go toolchain differences can change the digest. The production registry, base images, signing and scanning are excluded.
-- [The renderer](simulate.py) merges flat global, environment, sector and region settings, most specific last. It includes fingerprints for the two chart trees, Terraform and config templates. This detects definition changes even with identical values. It conservatively treats a changed shared definition as relevant to all four sectors. An unchanged proposal gets a Git note instead of a new PR. Sector branches contain only `sector.json` and `hydrator.metadata`.
-- [The pipeline](pipeline.py) runs Terraform validate and plan against explicitly allowed, resource-free fixture programs. In the definition suite, it writes planned annotations to synthetic Secrets in kind, reads them back and renders vendored Helm charts from the recorded Git revision. It compares planned outputs and workload manifests with the previous version. The definition suite injects apply failure after the plan. API and replay modes inject a plan failure. No plan is applied and Helm output is discarded.
+- [The builder](layout.py) reads the selected source commit and runs [the repository renderer](../../scripts/render.py) for each sector. It applies the simulated API pin as a global overlay. The base renderer command above omits this simulated nudge. A proposal compares all runtime blobs and generated files, excluding the source metadata. An unchanged payload gets a Git note and no PR.
+- [The pipeline](pipeline.py) runs Terraform validate and plan against explicitly allowed, resource-free fixture programs. In the definition suite, it writes planned annotations to synthetic Secrets in kind, reads them back and reads the merged target’s regional inputs and renders its vendored Helm charts using the generated RC and MC overlays. The fixture consumes selected Terraform fields and synthetic bootstrap values. It compares planned outputs and workload manifests with the previous version. The definition suite injects apply failure after the plan. API and replay modes inject a plan failure. No plan is applied and Helm output is discarded.
 - Synthetic Application records provide health and revision to the real `ArgoCDCommitStatus` controller. The harness independently verifies member inventory. Control, scale and value-only experiments skip per-member Terraform and Helm work. [The monitor](signals.py) evaluates synthetic per-member samples with an accelerated clock. Live Argo CD reconciliation and Prometheus queries are excluded.
 - The example PRs on the public forks were made by a one-off driver during an earlier experiment. Current runs are entirely local. Only `--from-api` prints `TIMING`. It measures local API input to simulated readiness. The real source-merge-to-ready objective still requires measurements from a live pipeline.

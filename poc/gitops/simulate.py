@@ -68,7 +68,7 @@ def change(config, message, reset_pin=False):
 
 def hydrate(dry, initial=False, only=None):
     """Compare complete runtime trees, excluding source identity from the diff."""
-    if layout.route_at(REPO, dry) != ROUTE:
+    if list(layout.route_at(REPO, dry).items()) != list(ROUTE.items()):
         raise ValueError("This lab run requires a fixed promotion policy")
     changed = {}
     metadata = json.dumps({"drySha": dry})
@@ -271,6 +271,20 @@ def settled(active, dry):
 
 def merged(target, proposal, dry, force=False):
     layout.verify(git, REPO, proposal, dry, target)
+    if target in tide.review and dry not in tide.approvals and not force:
+        from scenarios import decision
+
+        wait(
+            "approval is the last missing check",
+            lambda: matches(
+                policies()[target]["proposed"],
+                proposal,
+                {"ordered": "success", "policy": "pending"},
+            ),
+        )
+        assert not tide.candidate(target, proposal)
+        print(f"BLOCK  {target} needs approval on {proposal[:8]}")
+        decision(sys.modules[__name__], target, proposal, dry)
     result = wait(
         f"Tide eligibility for {target} {proposal[:8]}",
         lambda: tide.merge(target, proposal, force),
@@ -524,26 +538,13 @@ def qualify(target, sha):
 def promote(seed, dry, started=None):
     old = start(seed)
     if "--approval" in sys.argv:
+        if tide.review - {STAGE}:
+            raise ValueError("The route already has an approval gate outside stage")
         tide.review.add(STAGE)
     proposed = hydrate(dry)
     assert set(proposed) == set(TARGETS)
     active = {}
     for target in TARGETS:
-        if target in tide.review:
-            from scenarios import decision
-
-            head = proposed[target]
-            wait(
-                "approval is the last missing check",
-                lambda t=target, h=head: matches(
-                    policies()[t]["proposed"],
-                    h,
-                    {"ordered": "success", "policy": "pending"},
-                ),
-            )
-            assert not tide.candidate(target, head)
-            print("BLOCK  integration passed, stage needs approval on", head[:8])
-            decision(sys.modules[__name__], target, head, dry)
         sha = active[target] = merged(target, proposed[target], dry)
         health = "Degraded" if target == STAGE else "Healthy"
         failed = "eu-west-1/mc02" if target == FIRST else None
