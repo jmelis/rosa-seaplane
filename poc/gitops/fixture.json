@@ -1,5 +1,5 @@
 {
-  "defaults": { "replicas": 1, "image": "v1", "chart": 1 },
+  "defaults": { "replicas": 1, "image": "v2", "chart": 2 },
   "environments": {
     "integration": {
       "sectors": {
