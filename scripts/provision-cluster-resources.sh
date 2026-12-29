@@ -72,7 +72,7 @@ init_central_state() {
 # the regional cluster provisioner can delegate into it.
 resolve_environment_hosted_zone() {
     local region_deployment="$1"
-    local config_file="deploy/${ENVIRONMENT}/${region_deployment}/pipeline-provisioner-inputs/terraform.json"
+    local config_file="${DEPLOY_ROOT}/${region_deployment}/pipeline-provisioner-inputs/terraform.json"
     local zone_name hosted_zones
 
     ENVIRONMENT_DOMAIN=""
@@ -274,10 +274,10 @@ generate_pipeline_file_paths() {
 
     if [ "$cluster_type" = "regional" ]; then
         jq -n \
-            --arg env "$env" \
+            --arg root "${DEPLOY_ROOT:-deploy/$env}" \
             --arg region "$region_deployment" \
             '[
-                ("deploy/" + $env + "/" + $region + "/{pipeline-regional-cluster-inputs/**,argocd-values-regional-cluster.yaml,argocd-bootstrap-regional-cluster/**}"),
+                ($root + "/" + $region + "/{pipeline-regional-cluster-inputs/**,argocd-values-regional-cluster.yaml,argocd-bootstrap-regional-cluster/**}"),
                 "scripts/{pipeline-common/**,buildspec/bootstrap-argocd-rc.sh,buildspec/provision-cluster.sh,buildspec/provision-infra-rc.sh,buildspec/wait-for-regional-api.sh}",
                 "terraform/config/{codebuild-regional-cluster/buildspec-combined.yml,regional-cluster/**,account-access-dynamodb-provisioning/**}",
                 "terraform/modules/{vpc,eks-cluster,ecs-bootstrap,bastion,api-gateway,sre-ui-alb,rhobs-api-gateway,dns-zone-operator,authz,zoa,zoa-lambda}/**",
@@ -286,11 +286,11 @@ generate_pipeline_file_paths() {
             ]'
     elif [ "$cluster_type" = "management" ]; then
         jq -n \
-            --arg env "$env" \
+            --arg root "${DEPLOY_ROOT:-deploy/$env}" \
             --arg region "$region_deployment" \
             --arg mc_id "$cluster_id" \
             '[
-                ("deploy/" + $env + "/" + $region + "/{pipeline-management-cluster-" + $mc_id + "-inputs/**,argocd-values-management-cluster.yaml,argocd-bootstrap-management-cluster/**}"),
+                ($root + "/" + $region + "/{pipeline-management-cluster-" + $mc_id + "-inputs/**,argocd-values-management-cluster.yaml,argocd-bootstrap-management-cluster/**}"),
                 "scripts/{pipeline-common/**,buildspec/bootstrap-argocd-mc.sh,buildspec/provision-cluster.sh,buildspec/provision-infra-mc.sh,buildspec/provision-kube-applier-dynamodb.sh,buildspec/provision-mc-zoa-target-ssm.sh,buildspec/register.sh}",
                 "terraform/config/{codebuild-management-cluster/buildspec-combined.yml,management-cluster/**,kube-applier-dynamodb-provisioning/**,mc-zoa-target-ssm-provisioning/**}",
                 "terraform/modules/{vpc,eks-cluster,ecs-bootstrap,bastion,zoa-lambda,dns-pod-identity,hypershift-oidc,prometheus-remote-write,loki-log-forwarder,cloudwatch-exporter,grafana-cloudwatch-logs,kube-applier,kube-applier-dynamodb}/**"
@@ -793,6 +793,8 @@ run_cluster_action() {
 }
 
 ENVIRONMENT="${ENVIRONMENT:-${TARGET_ENVIRONMENT:-staging}}"
+source "$(dirname "${BASH_SOURCE[0]}")/pipeline-common/deploy.sh"
+DEPLOY_ROOT=$(deploy_root "$ENVIRONMENT" "${BOOTSTRAP_REGION:-}")
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
@@ -822,8 +824,8 @@ validate_environment
 # Detect TF state region
 init_central_state
 TF_STATE_REGION=""
-if [ -d "deploy/${ENVIRONMENT}" ]; then
-    FIRST_REGIONAL_JSON=$(find "deploy/${ENVIRONMENT}" -name "regional-cluster.json" -path "*/pipeline-provisioner-inputs/*" -type f | head -n 1)
+if [ -d "${DEPLOY_ROOT}" ]; then
+    FIRST_REGIONAL_JSON=$(find "${DEPLOY_ROOT}" -name "regional-cluster.json" -path "*/pipeline-provisioner-inputs/*" -type f | head -n 1)
     if [ -n "$FIRST_REGIONAL_JSON" ]; then
         TF_STATE_REGION=$(jq -r '.tf_state_region // empty' "$FIRST_REGIONAL_JSON" 2>/dev/null || echo "")
     fi
@@ -846,7 +848,13 @@ PROVISION_FAILURES=0
 # DNS Environment Zone (looked up; created/owned by rosa-seaplane-internal)
 # ──────────────────────────────────────────────────────────────────────────────
 
-for _first_region_dir in deploy/${ENVIRONMENT}/*/; do
+shopt -s nullglob
+region_dirs=("$DEPLOY_ROOT"/*/)
+shopt -u nullglob
+if [[ -n ${BOOTSTRAP_REGION:-} ]]; then
+    region_dirs=("$DEPLOY_ROOT/$BOOTSTRAP_REGION/")
+fi
+for _first_region_dir in "${region_dirs[@]}"; do
     [ -d "$_first_region_dir" ] || continue
     _region_deployment=$(basename "$_first_region_dir")
     break
@@ -860,21 +868,18 @@ fi
 # Process regions
 # ──────────────────────────────────────────────────────────────────────────────
 
-if [ ! -d "deploy/${ENVIRONMENT}" ]; then
-    echo "ERROR: Environment directory does not exist: deploy/${ENVIRONMENT}" >&2
+if [ ! -d "${DEPLOY_ROOT}" ]; then
+    echo "ERROR: Environment directory does not exist: ${DEPLOY_ROOT}" >&2
     exit 1
 fi
 
-shopt -s nullglob
-region_dirs=("deploy/${ENVIRONMENT}"/*/)
-shopt -u nullglob
 
 if [ ${#region_dirs[@]} -eq 0 ]; then
-    echo "ERROR: No region directories found in deploy/${ENVIRONMENT}/" >&2
+    echo "ERROR: No region directories found in ${DEPLOY_ROOT}/" >&2
     exit 1
 fi
 
-for region_dir in deploy/${ENVIRONMENT}/*/; do
+for region_dir in "${region_dirs[@]}"; do
     [ -d "$region_dir" ] || continue
 
     REGION_DEPLOYMENT=$(basename "$region_dir")

@@ -4,26 +4,21 @@ import json
 import subprocess
 import sys
 import time
-from functools import lru_cache
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import layout
+import yaml
 from nudge import PIN, api_tag, build
-from pipeline import MC, RC, pipeline
+from pipeline import pipeline
 from signals import Monitor
 from tide import Tide
 
 HERE = Path(__file__).resolve().parent
 REPO = Path("data/github/demo/deploy.git")
 SOURCE = "gitops-poc-main"
-FIXTURE = "poc/gitops/fixture.json"
 NOTES = "refs/notes/hydrator.metadata"
-INT, STAGE, FIRST, LAST = TARGETS = (
-    "environment/integration/s1",
-    "environment/stage/s1",
-    "environment/production/s1",
-    "environment/production/s2",
-)
+ROUTE = {}
 
 
 def run(*args, data=None):
@@ -54,99 +49,45 @@ def wait(description, condition):
     raise TimeoutError(description)
 
 
-def render(config):
-    """Merge flat fixture values from least to most specific."""
-    snapshots = {}
-    for env, environment in config["environments"].items():
-        for name, sector in environment["sectors"].items():
-            branch = f"environment/{env}/{name}"
-            regions = {}
-            for region, entry in sector["regions"].items():
-                values = config["defaults"].copy()
-                for layer in (environment, sector, entry):
-                    overrides = layer.get("values", {})
-                    if {"image", "apiImage", "zoa", "chart"}.intersection(overrides):
-                        raise ValueError(
-                            f"Pins must be global. Check {branch} {region}"
-                        )
-                    values.update(overrides)
-                regions[region] = {"values": values, "mcs": entry["mcs"]}
-            snapshots[branch] = {"sector": branch, "regions": regions}
-    return snapshots
+def configure(dry):
+    global TARGETS, INT, STAGE, FIRST, LAST, ROUTE
+    ROUTE = layout.route_at(REPO, dry)
+    TARGETS = tuple(ROUTE)
+    INT, STAGE, FIRST, *_, LAST = TARGETS
+    assert (INT, STAGE) == ("environment/integration/main", "environment/stage/main")
+    tide.review.update(t for t, gates in ROUTE.items() if gates.get("approval"))
 
 
 def blob(contents):
     return git("hash-object", "-w", "--stdin", data=contents)
 
 
-def change(config, message):
-    """Make a descendant of the checked-out fork commit in the test repo only."""
-    parent = git("rev-parse", SOURCE)
-    git("read-tree", parent)
-    git("update-index", "--index-info", data=f"0 {'0' * 40}\t{PIN}\n")
-    content = blob(json.dumps(config, indent=2) + "\n")
-    git("update-index", "--add", "--cacheinfo", f"100644,{content},{FIXTURE}")
-    dry = git("commit-tree", git("write-tree"), "-p", parent, "-m", message)
-    git("update-ref", f"refs/heads/{SOURCE}", dry, parent)
-    return dry
-
-
-@lru_cache(maxsize=256)
-def snapshots_at(dry):
-    config = json.loads(git("show", f"{dry}:{FIXTURE}"))
-    if git("ls-tree", "--name-only", dry, "--", PIN):
-        config["defaults"]["apiImage"] = api_tag(
-            json.loads(git("show", f"{dry}:{PIN}"))
-        )
-    # Compare deployable definitions too. Exclude docs and tests from each tree.
-    paths = [RC, MC, "terraform", "poc/gitops/prerequisites.tf", "config/templates"]
-    entries = git("ls-tree", "-r", dry, "--", *paths).splitlines()
-
-    def fingerprint(roots):
-        import hashlib
-
-        chosen = []
-        for entry in entries:
-            path = entry.split("\t", 1)[1]
-            if (
-                path.startswith(roots)
-                and not path.endswith((".md", ".tftest.hcl"))
-                and "/tests/" not in path
-            ):
-                chosen.append(entry)
-        return hashlib.sha256("\n".join(chosen).encode()).hexdigest()
-
-    definitions = {
-        "terraform": fingerprint(("terraform/", "poc/gitops/prerequisites.tf")),
-        "charts": fingerprint((RC, MC, "config/templates/")),
-    }
-    snapshots = render(config)
-    for snapshot in snapshots.values():
-        snapshot["definitions"] = definitions
-    return snapshots
+def change(config, message, reset_pin=False):
+    return layout.change(git, REPO, SOURCE, config, message, reset_pin)
 
 
 def hydrate(dry, initial=False, only=None):
-    """Publish proposals to the test SCM. Only seeding writes active refs directly."""
-    snapshots = snapshots_at(dry)
-    assert set(snapshots) == set(TARGETS)
+    """Compare complete runtime trees, excluding source identity from the diff."""
+    if layout.route_at(REPO, dry) != ROUTE:
+        raise ValueError("This lab run requires a fixed promotion policy")
     changed = {}
     metadata = json.dumps({"drySha": dry})
-    for target, snapshot in snapshots.items():
+    for target in TARGETS:
         if only is not None and target not in only:
             continue
         proposal = target + "-next"
-        content = json.dumps(snapshot, sort_keys=True, indent=2)
-        if not initial and git("show", proposal + ":sector.json") == content:
+        payload, tree = layout.trees(git, REPO, dry, target)
+        if not initial and not git(
+            "diff",
+            "--name-only",
+            payload,
+            proposal,
+            "--",
+            ".",
+            ":(exclude)hydrator.metadata",
+        ):
             sha = git("rev-parse", proposal)
         else:
-            tree = git(
-                "mktree",
-                data=(
-                    f"100644 blob {blob(metadata)}\thydrator.metadata\n"
-                    f"100644 blob {blob(content)}\tsector.json\n"
-                ),
-            )
             parents = []
             if not initial:
                 active = git("rev-parse", target)
@@ -231,16 +172,17 @@ tide = Tide(git, api, policies)
 
 def start(seed):
     active = hydrate(seed, initial=True)
-    strategy = (HERE / "strategy.yaml").read_text()
-    if len(TARGETS) > 4:
-        extra = "".join(
-            f"    - branch: {t}\n      autoMerge: false\n" for t in TARGETS[4:]
-        )
-        strategy = strategy.replace(
-            "---\napiVersion: promoter.argoproj.io/v1alpha1\nkind: ArgoCDCommitStatus",
-            extra
-            + "---\napiVersion: promoter.argoproj.io/v1alpha1\nkind: ArgoCDCommitStatus",
-        )
+    resources = list(yaml.safe_load_all((HERE / "strategy.yaml").read_text()))
+    spec = next(
+        item["spec"] for item in resources if item["kind"] == "PromotionStrategy"
+    )
+    spec["environments"] = []
+    for target, policy in ROUTE.items():
+        entry = {"branch": target, "autoMerge": False}
+        if policy.get("e2e"):
+            entry["activeCommitStatuses"] = [{"key": "e2e"}]
+        spec["environments"].append(entry)
+    strategy = yaml.safe_dump_all(resources)
     for t in TARGETS:
         tide.protect(t, ["policy", "ordered"])
     run("kubectl", "apply", "-f", "-", data=strategy)
@@ -250,7 +192,7 @@ def start(seed):
 
 def gates(target, phase):
     keys = ["argocd-health", "deployed", "soak", "prometheus"]
-    if target in (INT, STAGE):
+    if ROUTE[target].get("e2e"):
         keys.append("e2e")
     return dict.fromkeys(keys, phase)
 
@@ -328,14 +270,7 @@ def settled(active, dry):
 
 
 def merged(target, proposal, dry, force=False):
-    assert json.loads(git("show", proposal + ":hydrator.metadata")) == {"drySha": dry}
-    assert (
-        json.loads(git("show", proposal + ":sector.json")) == snapshots_at(dry)[target]
-    )
-    assert git("ls-tree", "--name-only", proposal).splitlines() == [
-        "hydrator.metadata",
-        "sector.json",
-    ]
+    layout.verify(git, REPO, proposal, dry, target)
     result = wait(
         f"Tide eligibility for {target} {proposal[:8]}",
         lambda: tide.merge(target, proposal, force),
@@ -357,12 +292,7 @@ def merged(target, proposal, dry, force=False):
     sha = git("rev-parse", target)
     assert sha == pr["mergeCommitSHA"] == result
     assert git("rev-parse", sha + "^{tree}") == git("rev-parse", proposal + "^{tree}")
-    assert json.loads(git("show", sha + ":hydrator.metadata"))["drySha"] == dry
-    assert git("ls-tree", "--name-only", sha).splitlines() == [
-        "hydrator.metadata",
-        "sector.json",
-    ]
-    assert json.loads(git("show", sha + ":sector.json")) == snapshots_at(dry)[target]
+    layout.verify(git, REPO, sha, dry, target)
     print(f"MERGE  local PR #{pr['number']} → {target} at {sha[:8]} (source {dry[:8]})")
     return sha
 
@@ -441,14 +371,18 @@ def api_wave(dry, started=None):
     tag = api_tag(pin)
     print(f"API    {tag}")
     print(f"NUDGE  Seaplane merge {dry}")
-    before = snapshots_at(seed)
-    after = snapshots_at(dry)
-    for target, snapshot in after.items():
-        for region, entry in snapshot["regions"].items():
-            old = before[target]["regions"][region]["values"].copy()
-            assert old.get("apiImage") != tag
-            assert entry["values"] == {**old, "apiImage": tag}
-    promote(seed, dry, started)
+    active = promote(seed, dry, started)
+    for target, sha in active.items():
+        for region in layout.inventory(git, sha):
+            values = layout.api_values(git, sha, region)
+            assert values["app"]["image"]["tag"] == tag
+            before = layout.trees(git, REPO, seed, target)[0]
+            paths = git(
+                "diff", "--name-only", before, sha, "--", f"deploy/{region}"
+            ).splitlines()
+            assert paths == [f"deploy/{region}/argocd-values-regional-cluster.yaml"], (
+                paths
+            )
     assert_order(TARGETS)
     print("PASS   one API digest through four sectors. All MC images unchanged.")
 
@@ -496,6 +430,10 @@ def main():
     )
     base = git("rev-parse", SOURCE)
     print(f"Source branch {SOURCE} starts at {base}")
+    if git("ls-tree", "--name-only", base, "--", "deploy"):
+        raise ValueError("The source branch must not contain deploy/")
+    configure(base)
+    print("ROUTE ", " → ".join(TARGETS))
     if any(mode in sys.argv for mode in ("--suite", "--scale", "--busy", "--overlap")):
         import scenarios
 
@@ -505,35 +443,49 @@ def main():
         dry = local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]), base)
         return api_wave(dry, started)
     if "--api" in sys.argv:
-        recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
-        if not recorded:
-            raise ValueError("No API nudge recorded on this branch")
-        return api_wave(recorded)
-    replay = "--replay" in sys.argv[2:]
-    if replay:
-        revisions = git(
-            "rev-list", "--first-parent", "-3", SOURCE, "--", FIXTURE
+        pin = git("show", base + ":" + PIN) + "\n"
+        layout.commit(git, SOURCE, "Before recorded nudge", {PIN: None})
+        return api_wave(
+            layout.commit(git, SOURCE, "Replay recorded digest", {PIN: pin})
+        )
+    cfg = layout.load(REPO, base)
+    layout.seed(cfg)
+    # Replay the historical *changes* on the current source layout.
+    versions = [(1, 2), (2, 2), (2, 3)]
+    if "--replay" in sys.argv:
+        fixture = "poc/gitops/fixture.json"
+        commits = git(
+            "rev-list",
+            "--diff-filter=AM",
+            "--first-parent",
+            "-3",
+            SOURCE,
+            "--",
+            fixture,
         ).splitlines()
-        if len(revisions) != 3:
-            raise RuntimeError(
-                "Replay requires the three fixture commits. Use a full clone."
-            )
-        stage, coupled, seed = revisions
-        config = json.loads(git("show", seed + ":" + FIXTURE))
-    else:
-        config = json.loads((HERE / "fixture.json").read_text())
-        seed = change(config, "Seed the local baseline")
+        history = [
+            json.loads(git("show", f"{commit}:{fixture}"))
+            for commit in reversed(commits)
+        ]
+        versions = [
+            (v["defaults"]["chart"], v["environments"]["stage"]["values"]["replicas"])
+            for v in history
+        ]
+        assert len(versions) == 3, "Replay requires a full clone"
 
-    config["defaults"]["chart"] += 1
-    config["defaults"]["image"] = "v" + str(config["defaults"]["chart"])
-    dry = (
-        coupled if replay else change(config, "Update the image and its chart together")
-    )
-    assert json.loads(git("show", dry + ":" + FIXTURE)) == config
+    def revision(index, title):
+        version, count = versions[index]
+        layout.image(cfg, f"v{version}")
+        layout.replicas(cfg, layout.STAGE, count)
+        layout.app(cfg, layout.GLOBAL)["serviceAccount"] = {
+            "annotations": {"poc.example.invalid/chart": f"demo-v{version}"}
+        }
+        return change(cfg, title, reset_pin=True)
+
+    seed = revision(0, "Seed the local baseline")
+    dry = revision(1, "Update the image and its chart together")
     active = promote(seed, dry)
-    config["environments"]["stage"]["values"]["replicas"] += 1
-    dry = stage if replay else change(config, "Change only the stage replica count")
-    assert json.loads(git("show", dry + ":" + FIXTURE)) == config
+    dry = revision(2, "Change only the stage replica count")
     proposed = hydrate(dry)
     assert set(proposed) == {STAGE}
     previous = active[STAGE]
@@ -549,14 +501,12 @@ def main():
 
 
 def measure(target, sha, ready=True, health="Healthy", alert=False):
-    snapshot = json.loads(git("show", sha + ":sector.json"))
-    assert snapshot["sector"] == target
     samples = {
         f"{reg}/{role}": True
-        for reg, info in snapshot["regions"].items()
-        for role in ["rc", *(f"mc-{n + 1}" for n in range(info["mcs"]))]
+        for reg, info in layout.inventory(git, sha).items()
+        for role in ["rc", *info["management_clusters"]]
     }
-    monitor = Monitor(frozenset(samples))
+    monitor = Monitor(frozenset(samples), minutes=ROUTE[target]["soakMinutes"])
     if alert:
         samples[next(iter(samples))] = False
     for minute in range(monitor.minutes + 1):
@@ -566,7 +516,7 @@ def measure(target, sha, ready=True, health="Healthy", alert=False):
 
 def qualify(target, sha):
     values = measure(target, sha)
-    if target in (INT, STAGE):
+    if ROUTE[target].get("e2e"):
         values["e2e"] = "success"
     signals(target, sha, values)
 
@@ -596,7 +546,7 @@ def promote(seed, dry, started=None):
             decision(sys.modules[__name__], target, head, dry)
         sha = active[target] = merged(target, proposed[target], dry)
         health = "Degraded" if target == STAGE else "Healthy"
-        failed = "eu-west-1/mc-2" if target == FIRST else None
+        failed = "eu-west-1/mc02" if target == FIRST else None
         state = pipeline(git, REPO, sha, old[target], failed, health)
         signals(
             target,

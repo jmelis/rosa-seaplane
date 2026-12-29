@@ -1,0 +1,8 @@
+# Synthetic production environment for the fork's disposable Promoter lab.
+dns:
+  domain: production.example.invalid
+applications:
+  regional-cluster:
+    seaplane-api:
+      deployment:
+        replicas: 3

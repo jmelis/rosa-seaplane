@@ -1,0 +1,10 @@
+# The order here is the promotion order. Regions belong to their directory.
+targets:
+  - name: integration/main
+    gates: { e2e: true, soakMinutes: 30 }
+  - name: stage/main
+    gates: { e2e: true, soakMinutes: 30 }
+  - name: production/s1
+    gates: { soakMinutes: 30 }
+  - name: production/s2
+    gates: { soakMinutes: 30 }

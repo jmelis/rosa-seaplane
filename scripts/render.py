@@ -10,7 +10,7 @@
 """
 Renders deploy/ output files from config/ values + Jinja2 templates.
 
-Config inheritance: defaults.yaml -> <env>/defaults.yaml -> <env>/<region>.yaml
+Config inheritance: defaults.yaml -> <env>/defaults.yaml -> [<sector>/defaults.yaml] -> <region>.yaml
 """
 
 import argparse
@@ -214,6 +214,68 @@ def discover_environments(config_dir: Path) -> list[str]:
 def discover_regions(env_dir: Path) -> list[str]:
     """Find region files in an environment directory."""
     return sorted(f.stem for f in env_dir.glob("*.yaml") if f.name != "defaults.yaml")
+
+
+
+def promotion_route(config_dir: Path) -> dict[str, dict]:
+    """The filesystem defines membership. Policy orders all standing sectors."""
+    raw = load_yaml(config_dir / "promotion.yaml")
+    targets = raw.get("targets")
+    if set(raw) != {"targets"} or not isinstance(targets, list) or not targets:
+        raise ValueError("Expected a nonempty promotion.yaml targets list")
+    route = {}
+    for item in targets:
+        if not isinstance(item, dict) or set(item) - {"name", "gates"}:
+            raise ValueError("Targets accept only name and gates, never a region list")
+        name, gates = item.get("name"), item.get("gates", {})
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*", name):
+            raise ValueError(f"Invalid target: {name!r}")
+        if name in route or name.endswith("-next"):
+            raise ValueError(f"Duplicate or reserved branch: {name}")
+        if (not isinstance(gates, dict) or set(gates) - {"e2e", "soakMinutes", "approval"}
+                or any(type(gates.get(k, False)) is not bool for k in ("e2e", "approval"))
+                or type(gates.get("soakMinutes")) is not int or gates["soakMinutes"] < 0):
+            raise ValueError(f"Invalid gates for {name}")
+        route[name] = gates
+    if sum(g.get("approval", False) for g in route.values()) > 1:
+        raise ValueError("At most one manual gate is allowed")
+    owners = {}
+    found = set()
+    for env in discover_environments(config_dir):
+        root = config_dir / env
+        if is_ephemeral_env(env, load_yaml(root / "defaults.yaml").get("inherits")):
+            continue
+        if discover_regions(root):
+            raise ValueError(f"Standing regions must be inside a sector: {root}")
+        for folder in sorted(root.iterdir()):
+            if not folder.is_dir() or folder.name.startswith("."):
+                continue
+            name = f"{env}/{folder.name}"
+            regions = discover_regions(folder)
+            if not regions:
+                raise ValueError(f"Empty sector: {name}")
+            found.add(name)
+            for region in regions:
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", region):
+                    raise ValueError(f"Invalid region: {region}")
+                if (env, region) in owners:
+                    raise ValueError(f"Duplicate region in {env}: {region}")
+                owners[env, region] = name
+    if found != set(route):
+        raise ValueError(f"Sector and route mismatch: {sorted(found ^ set(route))}")
+    east = owners.get(("production", "us-east-1"))
+    if east and east != next(reversed(route)):
+        raise ValueError("The production sector containing us-east-1 must be last")
+    return route
+
+
+def region_sources(config_dir: Path, env: str, route: dict, target: str | None):
+    """Select a sector or the whole environment for local validation."""
+    folders = [config_dir / key for key in route
+               if key.split("/")[0] == env and (not target or key == target)]
+    if not folders:
+        folders = [config_dir / env]
+    return {r: folder for folder in folders for r in discover_regions(folder)}
 
 
 # -- Rendering ----------------------------------------------------------------
@@ -484,7 +546,7 @@ CONTEXT_VARS = {
     "cluster_type",
     "application_values", "region_configs", "eph_prefix",
     "mc_key", "region",
-    "pinned", "mc_account_ids", "ci",
+    "pinned", "mc_account_ids", "ci", "sector_snapshot",
 }
 
 _DOC_RE = re.compile(r"^\s*#\s*(?:#\s*)?@doc\s+(\S+)\s+(.+)$", re.MULTILINE)
@@ -751,6 +813,9 @@ def main() -> int:
         "--update-docs", action="store_true",
         help="Regenerate @used-by lines from template scanning",
     )
+    parser.add_argument("--list-targets", action="store_true", help="Print sectors in promotion order")
+    parser.add_argument("--target", help="Render one standing sector, e.g. production/s2")
+    parser.add_argument("--out", type=Path, help="Empty deployment directory for --target")
     args = parser.parse_args()
     eph_prefix = args.eph_prefix
 
@@ -771,17 +836,41 @@ def main() -> int:
         print(f"Error: Config directory not found: {config_dir}", file=sys.stderr)
         return 1
 
-    environments = discover_environments(config_dir)
+    route = promotion_route(config_dir) if (config_dir / "promotion.yaml").exists() else {}
+    if args.list_targets:
+        print(*route, sep="\n")
+        return 0
+    if bool(args.out) != bool(args.target):
+        parser.error("--target and --out must be used together")
+    if args.target:
+        if args.target not in route or eph_prefix:
+            parser.error("Choose a known standing sector without an ephemeral prefix")
+        if args.out.resolve().is_relative_to(deploy_dir.resolve()):
+            parser.error("Choose a separate output outside the local deploy/ preview")
+        deploy_dir = args.out
+    return render_deploy(config_dir, deploy_dir, argocd_config_dir, route, args.target, eph_prefix)
+
+
+def render_deploy(config_dir, deploy_dir, argocd_config_dir, route, target=None, eph_prefix="", overrides=None):
+    """Render a fresh sector tree or update the local all-environment preview."""
+    templates_dir = config_dir / "templates"
+    if target:
+        if target not in route or (deploy_dir.exists() and any(deploy_dir.iterdir())):
+            raise ValueError("A known target and an empty output directory are required")
+        environments = [target.split("/")[0]]
+    else:
+        environments = discover_environments(config_dir)
     if not environments:
         print("Error: No environments found in config/", file=sys.stderr)
         return 1
 
-    cluster_types = sorted(
+    cluster_types = ["management-cluster", "regional-cluster"] if target else sorted(
         d.name for d in argocd_config_dir.iterdir()
         if d.is_dir() and not d.name.startswith(".") and d.name.endswith("cluster")
     )
-    global_defaults = load_yaml(config_dir / "defaults.yaml")
-    global_defaults_ruamel = load_yaml_ruamel(config_dir / "defaults.yaml")
+    global_defaults = deep_merge(load_yaml(config_dir / "defaults.yaml"), overrides or {})
+    if not target:
+        global_defaults_ruamel = load_yaml_ruamel(config_dir / "defaults.yaml")
 
     if eph_prefix:
         print(f"Ephemeral prefix: {eph_prefix}")
@@ -807,7 +896,9 @@ def main() -> int:
             env_defaults_ruamel = deep_merge_ruamel(
                 load_yaml_ruamel(config_dir / base_env / "defaults.yaml"), env_defaults_ruamel
             )
-        regions = discover_regions(env_dir)
+        env_output = deploy_dir if target else deploy_dir / env_name
+        sources = region_sources(config_dir, env_name, route, target)
+        regions = sorted(sources)
         if not regions:
             continue
 
@@ -817,35 +908,40 @@ def main() -> int:
 
         # -- Stage 1: Merge config hierarchy → _merged_config.yaml --------
         region_configs = {}
-        region_configs_ruamel = {}
         for region in regions:
-            region_yaml = load_yaml(env_dir / f"{region}.yaml")
-            region_configs[region] = deep_merge(deep_merge(global_defaults, env_defaults), region_yaml)
-            region_yaml_ruamel = load_yaml_ruamel(env_dir / f"{region}.yaml")
-            region_configs_ruamel[region] = deep_merge_ruamel(
-                deep_merge_ruamel(global_defaults_ruamel, env_defaults_ruamel), region_yaml_ruamel
-            )
-
-            out_dir = deploy_dir / env_name / region
-            config_output = out_dir / "_merged_config.yaml"
+            folder = sources[region]
+            layers = [folder / f"{region}.yaml"]
+            if folder != env_dir:
+                layers.insert(0, folder / "defaults.yaml")
+            merged = deep_merge(global_defaults, env_defaults)
+            for path in layers:
+                merged = deep_merge(merged, load_yaml(path))
+            region_configs[region] = merged
+            if target:
+                continue  # Diagnostics and comments stay in the local preview.
+            diagnostic = deep_merge_ruamel(global_defaults_ruamel, env_defaults_ruamel)
+            for path in layers:
+                diagnostic = deep_merge_ruamel(diagnostic, load_yaml_ruamel(path))
+            config_output = env_output / region / "_merged_config.yaml"
             config_output.parent.mkdir(parents=True, exist_ok=True)
             with open(config_output, "w") as f:
-                f.write(f"# Merged config: defaults.yaml → {env_name}/defaults.yaml → {env_name}/{region}.yaml\n")
-                f.write("# This file is the output of stage 1 (merge). Stage 2 feeds it to config/templates/.\n")
-                f.write("\n")
-                _ruamel.dump(region_configs_ruamel[region], f)
+                chain = [str(path.relative_to(config_dir)) for path in layers if path.exists()]
+                f.write(f"# Merged config: defaults.yaml → {env_name}/defaults.yaml → {' → '.join(chain)}\n")
+                f.write("# This file is the output of stage 1 (merge). Stage 2 feeds it to config/templates/.\n\n")
+                _ruamel.dump(diagnostic, f)
             print(f"  [OK] {config_output}")
 
         # Region definitions (env-level) — constructed by template
         render_file(templates_dir, "region-definitions.json",
                     {"region_configs": region_configs, "environment": env_name, "eph_prefix": eph_prefix},
-                    deploy_dir / env_name / "region-definitions.json")
+                    env_output / "region-definitions.json")
 
         # -- Stage 2: Feed merged config to templates → output files ----
         for region in regions:
             merged = region_configs[region]
             ctx = build_context(merged, env_name, region, eph_prefix,
                                 ephemeral=is_ephemeral_env(env_name, base_env))
+            ctx["sector_snapshot"] = bool(target)
             mc_list = build_mc_list(ctx, merged, eph_prefix)
             validate_cluster_topology(merged, ctx, mc_list, env_name, region)
             ctx["management_clusters"] = mc_list
@@ -853,7 +949,7 @@ def main() -> int:
             ctx["applications"] = app_config
             env_region_mcs[env_name][region] = {mc["management_id"] for mc in mc_list}
 
-            out_dir = deploy_dir / env_name / region
+            out_dir = env_output / region
 
             # 1:1 templates
             render_file(templates_dir, "pipeline-provisioner-inputs/terraform.json", ctx, out_dir / "pipeline-provisioner-inputs" / "terraform.json")
@@ -875,7 +971,8 @@ def main() -> int:
 
         print()
 
-    cleanup_stale_files(valid_envs, env_regions, env_region_mcs, deploy_dir)
+    if not target:
+        cleanup_stale_files(valid_envs, env_regions, env_region_mcs, deploy_dir)
     print("[OK] Rendering complete")
     return 0
 

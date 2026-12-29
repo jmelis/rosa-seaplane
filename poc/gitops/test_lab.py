@@ -5,23 +5,32 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import layout
 from scenarios import decision
 from signals import Monitor
-from simulate import render
 from tide import Tide
 
 
 class RenderTest(unittest.TestCase):
     def test_scoped_pins_rejected(self):
-        for name in ("image", "apiImage", "zoa", "chart"):
-            sector = {"regions": {"lab": {"mcs": 1}}, "values": {name: "other"}}
-            with self.subTest(key=name), self.assertRaises(ValueError):
-                render(
-                    {
-                        "defaults": {},
-                        "environments": {"stage": {"sectors": {"s1": sector}}},
+        for name in (
+            "production/defaults.yaml",
+            "production/s2/defaults.yaml",
+            "production/s2/us-east-1.yaml",
+        ):
+            for value in (
+                {"platform_image": "v1"},
+                {"regional_cluster": {"zoa_lambda_image_tag": "v2"}},
+                {
+                    "applications": {
+                        "regional-cluster": {
+                            "seaplane-api": {"app": {"image": {"tag": "alternate"}}}
+                        }
                     }
-                )
+                },
+            ):
+                with self.subTest(key=name), self.assertRaises(ValueError):
+                    layout.check_pins({name: value})
 
 
 class SoakTest(unittest.TestCase):
@@ -68,7 +77,7 @@ class SoakTest(unittest.TestCase):
 
 class MergeTest(unittest.TestCase):
     def setUp(self):
-        self.target = "environment/stage/s1"
+        self.target = "environment/stage/main"
         self.ref = {self.target: "base", self.target + "-next": "P", "P^{tree}": "tree"}
         self.pr = {
             "target": self.target,

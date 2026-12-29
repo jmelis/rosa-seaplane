@@ -4,12 +4,15 @@ import json
 import sys
 import time
 
+import layout as L
 from pipeline import application
 from signals import Monitor
 
 
 def execute(s, base):
-    config = json.loads(s.git("show", base + ":" + s.FIXTURE))
+    config = L.load(s.REPO, base)
+    L.seed(config)
+    config["integration/main/us-east-1.yaml"] = L.region(2)
     if "--scale" in sys.argv or "--busy" in sys.argv:
         return scale(s, config)
     if "--overlap" in sys.argv:
@@ -19,12 +22,10 @@ def execute(s, base):
 
 def synthetic(s, target, sha):
     """Report each member to Promoter. Scale/control runs omit plan and Helm."""
-    snapshot = json.loads(s.git("show", sha + ":sector.json"))
     apps = []
-    for region, entry in snapshot["regions"].items():
-        for i in range(entry["mcs"] + 1):
-            role = f"mc-{i}" if i else "rc"
-            name = f"{target.replace('/', '-')}-{region}-{role}"
+    for region, entry in L.inventory(s.git, sha).items():
+        for role in ["rc", *entry["management_clusters"]]:
+            name = f"{target.split('/')[1]}-{region}-{role}"
             apps.append(application(target, name, sha, "Healthy"))
     s.run(
         "kubectl",
@@ -68,15 +69,20 @@ def healthy(s, target, sha):
 
 def scale(s, cfg):
     """Hourly effective arrivals, one downstream release window every three arrivals."""
-    s.TARGETS += ("environment/production/s3", "environment/production/s4")
-    sectors = cfg["environments"]["production"]["sectors"] = {}
+    for key in list(cfg):
+        if key.startswith("production/s"):
+            del cfg[key]
+    targets = cfg[L.POLICY]["targets"]
     for i in range(4):
-        regions = {
-            ("us-east-1" if n == 39 else f"lab-{n:02d}"): {"mcs": 1}
-            for n in range(10 * i, 10 * i + 10)
-        }
-        sectors[f"s{i + 1}"] = {"regions": regions}
-    seed = s.change(cfg, "Seed 40 production regions")
+        if i >= 2:
+            targets.append(
+                {"name": f"production/s{i + 1}", "gates": {"soakMinutes": 30}}
+            )
+        for n in range(10 * i, 10 * i + 10):
+            name = "us-east-1" if n == 39 else f"lab-{n:02d}"
+            cfg[f"production/s{i + 1}/{name}.yaml"] = L.region()
+    seed = s.change(cfg, "Seed 40 production regions", reset_pin=True)
+    s.configure(seed)
     active = s.start(seed)
     if "--busy" in sys.argv:
         return busy(s, cfg, active)
@@ -85,7 +91,7 @@ def scale(s, cfg):
     expected = []
     count = 0
     for n in range(1, 25):
-        cfg["defaults"]["image"] = f"v{n + 2}"
+        L.image(cfg, f"v{n + 2}")
         dry = s.change(cfg, f"Hourly image {n}")
         window = s.TARGETS if n % 3 == 0 else (s.INT,)
         print(f"ARRIVE hour {n:02d} {dry[:8]} • {len(window)} targets")
@@ -137,7 +143,7 @@ def decision(s, t, h, dry):
 def overlap(s, cfg):
     """Replace a pending stage PR during integration soak, then exercise operator controls."""
     i, st, p, q = s.TARGETS
-    seed = s.change(cfg, "Seed overlap scenario")
+    seed = s.change(cfg, "Seed overlap scenario", reset_pin=True)
     active = s.start(seed)
     monitor = Monitor(frozenset({"rc", "mc-1", "mc-2"}), minutes=30)
     tide = s.tide
@@ -174,7 +180,7 @@ def overlap(s, cfg):
         )
 
     tide.review.add(st)
-    cfg["defaults"]["image"] = "v3"
+    L.image(cfg, "v3")
     a, ha = change("A")
     first = advance(i, a, ha, ready=False)
     s.signals(i, first, {"deployed": "success", "e2e": "success", **tick(first, 0)})
@@ -186,7 +192,7 @@ def overlap(s, cfg):
     # Supersede A while its approval is still green. The stage PR is reused.
     old_pr = next(pr["number"] for pr in s.api("pulls") if pr["headSHA"] == ha[st])
     tide.holds.add(q)
-    cfg["defaults"]["image"] = "v4"
+    L.image(cfg, "v4")
     b, hb = change("B replaces A")
     second = advance(i, b, hb, ready=False)
     assert tick(second, 21)["soak"] == "pending" and monitor.start == 21
@@ -231,10 +237,8 @@ def overlap(s, cfg):
     advance(p, b, hb)
     blocked(q, hb[q], ordered="success", policy="pending")
     pause("production/s2 held while B reached production/s1")
-    prod = cfg["environments"]["production"]
-    last = prod["sectors"]["s2"]
     for version in [6, 7]:
-        last["values"]["replicas"] = version
+        L.replicas(cfg, L.LAST, version)
         c, hc = change(f"Held replica update {version}", q)
         blocked(q, hc[q], ordered="success", policy="pending")
     tide.holds.remove(q)
@@ -242,29 +246,29 @@ def overlap(s, cfg):
     advance(q, c, hc)
     assert not tide.candidate(q, hb[q])
     print("PASS  hold, cumulative catch-up and rejection of superseded proposal")
-    prod["values"]["logLevel"] = "debug"
+    L.args(cfg, L.PROD)["logLevel"] = "debug"
     d, hd = change("Production log level", p, q)
     before = advance(p, d, hd, ready=False)
     s.signals(
         p, before, {"deployed": "success", "prometheus": "success", "soak": "pending"}
     )
     blocked(q, hd[q], ordered="pending", policy="success")
-    last["values"]["replicas"] = 8
+    L.replicas(cfg, L.LAST, 8)
     e, he = change("Urgent fix", q)
     blocked(q, he[q], ordered="pending", policy="success")
     pause(
         "First production sector still soaking. Force the entire second-sector queue."
     )
     forced = advance(q, e, he, force=True)
-    values = json.loads(s.git("show", forced + ":sector.json"))["regions"]["us-west-2"][
-        "values"
-    ]
-    assert values["replicas"] == 8 and values["logLevel"] == "debug"
+    values = L.api_values(s.git, forced, "us-west-2")
+    assert (
+        values["deployment"]["replicas"] == 8
+        and values["app"]["args"]["logLevel"] == "debug"
+    )
     assert s.git("rev-parse", p) == before
     healthy(s, p, before)
     print("PASS  force shipped log level and queued replica fix together")
-    sector = prod["sectors"]["s1"]
-    sector["values"] = {"replicas": 9}
+    L.replicas(cfg, L.FIRST, 9)
     f, hf = change("Bad sector setting", p)
     bad = advance(p, f, hf, ready=False)
     s.signals(
@@ -278,14 +282,14 @@ def overlap(s, cfg):
             {**s.gates(p, "success"), "prometheus": "failure", "soak": "pending"},
         ),
     )
-    del sector["values"]
+    del cfg[L.FIRST]
     g, hg = change("Revert bad setting on source", p)
     assert s.git("merge-base", g, f) == f and s.git(
         "rev-parse", g + "^{tree}"
     ) == s.git("rev-parse", e + "^{tree}")
     fixed = advance(p, g, hg, force=True)
-    assert s.git("show", fixed + ":sector.json") == s.git(
-        "show", before + ":sector.json"
+    assert s.git("rev-parse", fixed + ":deploy") == s.git(
+        "rev-parse", before + ":deploy"
     )
     assert not tide.candidate(p, hf[p], force=True)
     assert len(tide.approvals) == 2
@@ -299,45 +303,29 @@ def suite(s, cfg):
     """Promote real definition edits and verify inventories and member outputs."""
     from copy import deepcopy
 
-    from pipeline import BASE_TF, FEED_TF, INFRA_TF, RC, TF, pipeline
+    from pipeline import FEED_TF, INFRA_TF, RC, TF, pipeline
 
     _, st, p, q = s.TARGETS
     pin = s.git("show", s.SOURCE + ":" + s.PIN)
-    prod = cfg["environments"]["production"]
-    first, last = prod["sectors"].values()
-    east = last["regions"]["us-east-1"]
-    example = deepcopy(cfg)
-    layers = example["environments"]["production"]
-    sector = layers["sectors"]["s2"]
-    region = sector["regions"]["us-east-1"]
-    for expected, layer in zip((5, 4, 3, 1), (region, sector, layers, None)):
-        assert (
-            s.render(example)[q]["regions"]["us-east-1"]["values"]["replicas"]
-            == expected
-        )
-        if layer:
-            del layer["values"]["replicas"]
-    print("PASS  region > sector > environment > global")
 
     def commit(title, files):
-        parent = s.git("rev-parse", s.SOURCE)
-        s.git("read-tree", parent)
-        for path, contents in files.items():
-            s.git(
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                f"100644,{s.blob(contents)},{path}",
-            )
-        head = s.git("commit-tree", s.git("write-tree"), "-p", parent, "-m", title)
-        s.git("update-ref", "refs/heads/" + s.SOURCE, head, parent)
-        return head
+        return L.commit(s.git, s.SOURCE, title, files)
 
     def values(title):
-        return commit(title, {s.FIXTURE: json.dumps(cfg, indent=2)})
+        return s.change(cfg, title)
 
-    s.change(cfg, "Seed without API pin")
-    seed = commit("Baseline provider-free fixture", {TF: BASE_TF})
+    seed = s.change(cfg, "Seed without API pin", reset_pin=True)
+    example = deepcopy(cfg)
+    for expected, layer in zip((5, 4, 3, 1), (L.EAST, L.LAST, L.PROD, None)):
+        check = s.change(example, "Check nested inheritance")
+        tree = L.trees(s.git, s.REPO, check, q)[0]
+        assert (
+            L.api_values(s.git, tree, "us-east-1")["deployment"]["replicas"] == expected
+        )
+        if layer:
+            del L.app(example, layer)["deployment"]["replicas"]
+    print("PASS  region > sector > environment > global")
+    seed = values("Restore values after precedence checks")
     active = s.start(seed)
     history = []
     template = RC + "/templates/poc.yaml"
@@ -442,24 +430,26 @@ data:
         commit("Terraform output via Secret", {TF: FEED_TF}),
         s.TARGETS,
         "output",
-        {p: "eu-west-1/mc-2", q: "us-east-1"},
+        {p: "eu-west-1/mc02", q: "us-east-1"},
     )
-    cfg["defaults"]["zoa"] = "v2"
+    cfg[L.GLOBAL]["regional_cluster"]["zoa_lambda_image_tag"] = "v2"
     rollout(values("Global Terraform pin"), s.TARGETS, "zoa")
     rollout(commit("Tooling only", {"ci/poc-test.sh": "echo test"}), [])
-    prod["values"]["logLevel"] = "debug"
+    L.args(cfg, L.PROD)["logLevel"] = "debug"
     rollout(values("Production value"), [p, q])
-    last["values"]["logLevel"] = "warn"
+    L.args(cfg, L.LAST)["logLevel"] = "warn"
     rollout(values("Sector value"), [q])
-    before = s.snapshots_at(s.git("rev-parse", s.SOURCE))[q]["regions"]
-    east["values"]["replicas"] = 6
+    L.replicas(cfg, L.EAST, 6)
     dry = values("Region value")
-    after = s.snapshots_at(dry)[q]["regions"]
-    assert [r for r in after if after[r] != before[r]] == ["us-east-1"]
+    after = L.trees(s.git, s.REPO, dry, q)[0]
+    assert (
+        s.git("diff", "--name-only", active[q], after, "--", "deploy")
+        == "deploy/us-east-1/argocd-values-regional-cluster.yaml"
+    )
     rollout(dry, [q])
-    last["regions"]["lab-new"] = {"mcs": 1}
+    cfg["production/s2/lab-new.yaml"] = L.region()
     membership = values("New region starts from admitted source")
-    cfg["environments"]["stage"]["values"]["replicas"] += 1
+    L.replicas(cfg, L.STAGE, 4)
     ahead = values("Stage only, already queued")
     rollout(membership, [q])
     assert s.git("rev-parse", s.SOURCE) == ahead != membership
@@ -468,7 +458,7 @@ data:
         == membership
     )
     rollout(ahead, [st])
-    first["regions"]["lab-move"] = {"mcs": 1}
+    cfg["production/s1/lab-move.yaml"] = L.region()
     rollout(values("Prepare moving region"), [p])
 
     def transfer():
@@ -478,28 +468,27 @@ data:
         ]
         if revisions[0] != revisions[1]:
             return False
-        last["regions"]["lab-move"] = first["regions"].pop("lab-move")
+        cfg["production/s2/lab-move.yaml"] = cfg.pop("production/s1/lab-move.yaml")
         return True
 
     assert not transfer()
     print("BLOCK  destination behind, owner retained")
-    prod["values"]["logFormat"] = "text"
+    L.args(cfg, L.PROD)["logFormat"] = "text"
     rollout(values("Common cut before ownership transfer"), [p, q])
     assert transfer()
     cut = values("Move region forward")
-    for role in ["rc", "mc-1"]:
+    for role in ["rc", "mc01"]:
         s.run(
             "kubectl",
             "label",
             "applications.argoproj.io",
-            p.replace("/", "-") + "-lab-move-" + role,
+            "production-lab-move-" + role,
             "experiment=retired",
             "--overwrite",
         )
     rollout(cut, [p, q])
-    assert [
-        t for t, v in s.snapshots_at(cut).items() if "lab-move" in v["regions"]
-    ] == [q]
+    assert [t for t in s.TARGETS if "lab-move" in L.inventory(s.git, active[t])] == [q]
+    assert L.api_values(s.git, active[q], "lab-move")["deployment"]["replicas"] == 4
     s.assert_order(history)
     print("PASS  changes, skips, failures and region lifecycle", len(history), "PRs")
 
@@ -519,7 +508,7 @@ def busy(s, cfg, active):
     for minute in range(24 * 60 + len(targets) * 180):
         if minute < 24 * 60 and minute % 60 == 0:
             n = minute // 60 + 1
-            cfg["defaults"]["image"] = f"v{n + 2}"
+            L.image(cfg, f"v{n + 2}")
             revisions[n] = s.change(cfg, f"Hourly change {n}")
             pending.append(n)
             print(

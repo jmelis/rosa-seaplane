@@ -55,19 +55,7 @@ spec:
     - key: prometheus
     - key: soak
     - key: argocd-health
-  environments:
-    - branch: environment/integration/s1
-      autoMerge: false
-      activeCommitStatuses:
-        - key: e2e
-    - branch: environment/stage/s1
-      autoMerge: false
-      activeCommitStatuses:
-        - key: e2e
-    - branch: environment/production/s1
-      autoMerge: false
-    - branch: environment/production/s2
-      autoMerge: false
+  # The lab populates environments and gates from config/promotion.yaml.
 ---
 apiVersion: promoter.argoproj.io/v1alpha1
 kind: ArgoCDCommitStatus

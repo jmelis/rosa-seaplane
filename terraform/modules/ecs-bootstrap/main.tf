@@ -159,7 +159,7 @@ resource "aws_ecs_task_definition" "bootstrap" {
             # tracking-id annotations let the self-managed ArgoCD app adopt these resources.
             # redisSecretInit creates the Redis auth secret (disabled in the self-managed app).
             # Regional overlay carries admin.enabled / policy.default.
-            ARGOCD_VALUES="$REPO_DIR/deploy/$ENVIRONMENT/$REGION_DEPLOYMENT/argocd-values-$CLUSTER_TYPE.yaml"
+            ARGOCD_VALUES="$REPO_DIR/$(dirname "$REPOSITORY_PATH")/argocd-values-$CLUSTER_TYPE.yaml"
             if [[ ! -f "$ARGOCD_VALUES" ]]; then
               echo "ERROR: missing regional Argo CD values: $ARGOCD_VALUES" >&2
               exit 1

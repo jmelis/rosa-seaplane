@@ -6,6 +6,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 RC = "argocd/config/regional-cluster/seaplane-api"
 MC = "argocd/config/management-cluster/kube-applier"
@@ -114,7 +116,7 @@ def through_secret(cluster, annotations):
     return fields
 
 
-def helm(chart, values, annotations):
+def helm(chart, values, annotations, overlay):
     region = annotations["aws_region"]
     tag = values.get("apiImage", values["image"]) if chart == RC else values["image"]
     settings = {
@@ -154,7 +156,16 @@ def helm(chart, values, annotations):
         options["kube-applier"] = {"kubeApplier": settings}
 
     manifests = subprocess.run(
-        ["helm", "template", release, str(Path("charts") / chart), "-f", "-"],
+        [
+            "helm",
+            "template",
+            release,
+            str(Path("charts") / chart),
+            "-f",
+            str(overlay),
+            "-f",
+            "-",
+        ],
         input=json.dumps(options),
         text=True,
         stdout=subprocess.PIPE,
@@ -200,45 +211,49 @@ def pipeline(
     evidence=None,
     fail_apply=None,
 ):
-    snapshot = json.loads(git("show", sha + ":sector.json"))
-    target = snapshot["sector"]
-    dry = json.loads(git("show", sha + ":hydrator.metadata"))["drySha"]
-    Path("charts").mkdir(exist_ok=True)
-    # Only the vendored charts from the dry revision are used. No dependency update.
-    subprocess.run(
-        [
-            "git",
-            "--git-dir",
-            repo,
-            "--work-tree",
-            "charts",
-            "restore",
-            "--source",
-            dry,
-            "--worktree",
-            "--",
-            RC,
-            MC,
-        ],
-        check=True,
-    )
+    from layout import LAB_TF, inventory, restore
 
-    # Historical replays predate the current lab fixture. They always run the
-    # trusted local program. Definition experiments use an allowlisted Git blob.
-    program = git("show", dry + ":" + TF) + "\n" if evidence is not None else BASE_TF
+    target = json.loads(git("show", sha + ":hydrator.metadata"))["sector"]
+    members = inventory(git, sha)
+    # Use only the admitted tree, including the actual RC/MC overlays and inputs.
+    root = Path("charts")
+    root.mkdir(exist_ok=True)
+    restore(repo, sha, root, RC, MC, LAB_TF, "deploy")
+    program = (root / LAB_TF).read_text()
     apps = []
     failed = []
-    for region, entry in snapshot["regions"].items():
-        for role in ["rc", *(f"mc-{n + 1}" for n in range(entry["mcs"]))]:
-            cluster = f"{target.replace('/', '-')}-{region}-{role}"
+    for region, entry in members.items():
+        folder = root / "deploy" / region
+        for role in ["rc", *entry["management_clusters"]]:
+            cluster = f"{entry['environment']}-{region}-{role}"
             member = f"{region}/{role}"
+            chart = RC if role == "rc" else MC
+            kind = "regional-cluster" if role == "rc" else "management-cluster"
+            unit = kind if role == "rc" else f"{kind}-{role}"
+            inputs = json.loads(
+                (folder / f"pipeline-{unit}-inputs/terraform.json").read_text()
+            )
+            assert (
+                inputs["region"] == region
+                and inputs["environment"] == entry["environment"]
+            )
+            if role != "rc":
+                assert inputs["management_id"] == role
+            overlay = folder / f"argocd-values-{kind}.yaml"
+            bootstrap = (
+                folder / f"argocd-bootstrap-{kind}/applicationset.yaml"
+            ).read_text()
+            assert (
+                "$values/deploy/{{ .metadata.labels.region_deployment }}/argocd-values-"
+                in bootstrap
+            )
             planned = plan(
                 cluster,
-                region,
+                inputs["region"],
                 sha,
                 member != failing,
                 program,
-                entry["values"].get("zoa", "v1"),
+                inputs["zoa_lambda_image_tag"],
             )
             apply_failed = fail_apply in (region, member)
             if planned is None or apply_failed:
@@ -252,12 +267,23 @@ def pipeline(
             annotations, infra = planned
             if evidence is not None:
                 annotations = through_secret(cluster, annotations)
-            chart = RC if role == "rc" else MC
-            rendered = helm(chart, entry["values"], annotations)
-            if chart == MC and "apiImage" in entry["values"]:
-                original = entry["values"].copy()
-                original.pop("apiImage")
-                assert helm(chart, original, annotations) == rendered
+            values = yaml.safe_load(overlay.read_text())
+            base = yaml.safe_load((root / chart / "values.yaml").read_text())
+            if chart == RC:
+                api = values["seaplane-api"]
+                app = api["app"]
+                tag = app.get("image", base["seaplane-api"]["app"]["image"])["tag"]
+                replicas = api.get("deployment", {}).get("replicas", 1)
+                args = app.get("args", {})
+            else:
+                tag = base["kube-applier"]["kubeApplier"]["image"]["tag"]
+                replicas, args = 1, {}
+            rendered = helm(
+                chart,
+                {"image": tag, "replicas": replicas, "chart": 2, **args},
+                annotations,
+                overlay,
+            )
             if evidence is not None:
                 if chart == RC and "zone" in annotations:
                     assert "zone-blue" in rendered
@@ -275,9 +301,9 @@ def pipeline(
         if "/" in fail_apply:
             expected_failures = [fail_apply]
         else:
-            expected_failures = [fail_apply + "/rc"] + [
-                f"{fail_apply}/mc-{n + 1}"
-                for n in range(snapshot["regions"][fail_apply]["mcs"])
+            expected_failures = [
+                f"{fail_apply}/{role}"
+                for role in ["rc", *members[fail_apply]["management_clusters"]]
             ]
     assert failed == expected_failures
     # Promoter's test CRD has no status subresource. No Argo CD controller runs here.
@@ -311,7 +337,7 @@ def pipeline(
     }
     expected = {a["metadata"]["name"]: sha for a in apps}
     for member in failed:
-        stalled = target.replace("/", "-") + "-" + member.replace("/", "-")
+        stalled = target.split("/")[1] + "-" + member.replace("/", "-")
         expected[stalled] = old
     assert observed == expected, (observed, expected)
     return "pending" if failed else "success"

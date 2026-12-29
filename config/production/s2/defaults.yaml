@@ -1,0 +1,5 @@
+applications:
+  regional-cluster:
+    seaplane-api:
+      deployment:
+        replicas: 4

@@ -173,25 +173,10 @@ check-helm-locks: $(YQ) ## Verify Chart.lock matches Chart.yaml and vendored tgz
 helm-deps: ## Refresh Chart.lock and vendored tgz from Chart.yaml / Chart.sources.yaml
 	@YQ="$(YQ)" ./ci/update-helm-locks.sh
 
-check-rendered-files: ## Verify deploy/ is up to date with config.yaml
-	@echo "🔍 Rendering deploy/ from config.yaml..."
+check-rendered-files: ## Validate generated inputs without committing them on the source branch
 	@uv run --no-cache scripts/render.py
-	@echo "Checking for uncommitted changes in deploy/..."
-	@if ! git diff --exit-code deploy/; then \
-		echo ""; \
-		echo "❌ Rendered files in deploy/ are out of date."; \
-		echo "   Run 'uv run scripts/render.py' and commit the results."; \
-		exit 1; \
-	fi
-	@untracked=$$(git ls-files --others --exclude-standard deploy/); \
-	if [ -n "$$untracked" ]; then \
-		echo ""; \
-		echo "❌ Untracked rendered files found in deploy/:"; \
-		echo "$$untracked"; \
-		echo "   Run 'uv run scripts/render.py' and 'git add' the new files."; \
-		exit 1; \
-	fi
-	@echo "✅ Rendered files are up to date"
+	@test -z "$$(git ls-files deploy/)" || { echo "Remove generated deploy/ from the source index"; exit 1; }
+	@uv run scripts/test_render.py -q
 	@echo "🔍 Checking config documentation..."
 	@uv run --no-cache scripts/render.py --check-docs
 

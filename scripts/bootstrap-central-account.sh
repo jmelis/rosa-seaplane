@@ -40,10 +40,7 @@ ENVIRONMENT VARIABLES:
     GITHUB_REPOSITORY   GitHub repository in owner/name format (e.g., 'openshift-online/rosa-seaplane')
     GITHUB_BRANCH       Git branch to track (default: main)
     TARGET_ENVIRONMENT  Environment to monitor (default: staging)
-    AWS_REGION          AWS region to deploy to. Priority: 1) Source config filename (config/<env>/<region>.yaml),
-                        2) this env var, 3) AWS CLI config, 4) us-east-1. Region is extracted from the
-                        config filename stem (e.g., us-east-1.yaml -> us-east-1). Only use this env var
-                        for bootstrapping before any config files exist.
+    AWS_REGION          Select a region from the rendered inventory. Required for multiple regions.
     ENABLE_SLACK_NOTIFICATIONS  Enable CodeBuild failure notifications to Slack (true|false).
                              Opt-in: defaults to false. Set to true to enable.
     ENABLE_CODEPIPELINE_PUSH_TRIGGERS  Enable RC/MC source push triggers (true|false; default true).
@@ -135,60 +132,19 @@ GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-openshift-online/rosa-seaplane}"
 GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
 TARGET_ENVIRONMENT="${TARGET_ENVIRONMENT:-staging}"
 
-# Determine region from source config files (true source of truth)
-# Priority: 1) Source config filename (config/<env>/<region>.yaml), 2) AWS_REGION env var, 3) AWS CLI config
-# Region is encoded in the config filename stem (e.g., config/stage/us-east-1.yaml -> us-east-1)
-REGION=""
-REGION_FILES=($(find "config/${TARGET_ENVIRONMENT}" -maxdepth 1 -type f -name "*.yaml" ! -name "defaults.yaml" 2>/dev/null | sort))
-REGION_COUNT=${#REGION_FILES[@]}
-
-if [ "$REGION_COUNT" -eq 0 ]; then
-    echo "ERROR: No region config files found in config/${TARGET_ENVIRONMENT}/" >&2
-    echo "   Expected: config/${TARGET_ENVIRONMENT}/<region>.yaml" >&2
-    exit 1
-elif [ "$REGION_COUNT" -gt 1 ]; then
-    echo "WARNING: Multiple region configs found in config/${TARGET_ENVIRONMENT}/:" >&2
-    printf '  %s\n' "${REGION_FILES[@]}" | sed 's|^|   - |' >&2
-    echo "   Using first: $(basename "${REGION_FILES[0]}" .yaml)" >&2
-fi
-
-# Extract region from the first config filename
-REGION=$(basename "${REGION_FILES[0]}" .yaml)
-
-# Allow AWS_REGION or AWS CLI config to override if explicitly set
-configured_region=$(aws configure get region 2>/dev/null || true)
-REGION="${AWS_REGION:-${configured_region:-$REGION}}"
-
-if [ -z "$REGION" ]; then
-    echo "ERROR: Could not determine AWS region" >&2
-    echo "   Set AWS_REGION env var or configure 'aws configure set region <region>'" >&2
-    exit 1
-fi
-
-# Validate: all rendered CodeBuild configs should use the same region
-# This prevents CodeBuild projects from being scattered across different regions
-if [ -d "deploy/${TARGET_ENVIRONMENT}" ]; then
-    echo "Validating CodeBuild project regions for consistency..."
-    MISMATCHED_REGIONS=()
-    while IFS= read -r json_file; do
-        CONFIG_REGION=$(jq -r '.region // empty' "$json_file" 2>/dev/null)
-        if [ -n "$CONFIG_REGION" ] && [ "$CONFIG_REGION" != "$REGION" ]; then
-            MISMATCHED_REGIONS+=("$json_file: expected $REGION, got $CONFIG_REGION")
-        fi
-    done < <(find "deploy/${TARGET_ENVIRONMENT}" -type f -name "*.json" -path "*/pipeline-*-inputs/*" 2>/dev/null)
-
-    if [ ${#MISMATCHED_REGIONS[@]} -gt 0 ]; then
-        echo "ERROR: CodeBuild project region mismatch detected!" >&2
-        echo "Expected region: $REGION (from config/${TARGET_ENVIRONMENT}/<region>.yaml)" >&2
-        echo "" >&2
-        echo "Mismatched files:" >&2
-        printf '  %s\n' "${MISMATCHED_REGIONS[@]}" >&2
-        echo "" >&2
-        echo "Run 'uv run scripts/render.py' to regenerate deploy/ files from config/ source" >&2
-        exit 1
-    fi
-    echo "All CodeBuild project configs use region: $REGION"
-fi
+# Bootstrap a single region from its rendered inventory. Never implicitly
+# select the first region of a multi-region sector.
+cd "$REPO_ROOT"
+source scripts/pipeline-common/deploy.sh
+DEPLOY_ROOT=$(deploy_root "$TARGET_ENVIRONMENT" "${AWS_REGION:-}")
+inventory="$DEPLOY_ROOT/region-definitions.json"
+REGION=${AWS_REGION:-$(jq -er 'if length == 1 then keys[0] else error("Set AWS_REGION for multi-region bootstrap") end' "$inventory")}
+jq -e --arg region "$REGION" --arg env "$TARGET_ENVIRONMENT" \
+    '.[$region] | .aws_region == $region and .environment == $env' "$inventory" >/dev/null
+export BOOTSTRAP_REGION="$REGION"
+for file in "$DEPLOY_ROOT/$REGION"/pipeline-*-inputs/*.json; do
+    jq -e --arg region "$REGION" '(.region // $region) == $region' "$file" >/dev/null
+done
 
 NAME_PREFIX="${NAME_PREFIX:-}"
 SLACK_WEBHOOK_SSM_PARAM="${SLACK_WEBHOOK_SSM_PARAM:-/rosa-regional/slack/webhook-url}"
@@ -232,7 +188,7 @@ read_cluster_iam_descriptor() {
     jq -c --arg account_id "$target_account_id" '.account_id = $account_id' <<<"$descriptor"
 }
 
-RESOURCE_CONFIG_DIR="${REPO_ROOT}/deploy/${TARGET_ENVIRONMENT}/${REGION}/pipeline-provisioner-inputs"
+RESOURCE_CONFIG_DIR="${REPO_ROOT}/${DEPLOY_ROOT}/${REGION}/pipeline-provisioner-inputs"
 REGIONAL_CLUSTER=$(read_cluster_iam_descriptor "${RESOURCE_CONFIG_DIR}/regional-cluster.json" regional_id)
 MANAGEMENT_CLUSTERS='[]'
 for cluster_config in "${RESOURCE_CONFIG_DIR}"/management-cluster-*.json; do
@@ -487,5 +443,5 @@ echo "Bootstrap Complete!"
 echo "==================================================="
 echo ""
 echo "CodeBuild projects and CodePipelines have been created for RC/MC clusters."
-echo "To add more regions, update config/<env>/<region>.yaml and run scripts/render.py."
+echo "To add more regions, update config/<env>/<sector>/<region>.yaml and run scripts/render.py."
 echo ""

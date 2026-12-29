@@ -1,0 +1,9 @@
+provision_mcs:
+  mc01: {}
+  mc02: {}
+  mc03: {}
+applications:
+  regional-cluster:
+    seaplane-api:
+      deployment:
+        replicas: 5

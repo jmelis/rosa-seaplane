@@ -393,9 +393,9 @@ config_path_for_mode() {
     local mode="$1"
 
     if [[ "$mode" == "regional" ]]; then
-        echo "deploy/${ENVIRONMENT}/${TARGET_REGION}/pipeline-regional-cluster-inputs/terraform.json"
+        echo "${DEPLOY_ROOT:-deploy/${ENVIRONMENT}}/${TARGET_REGION}/pipeline-regional-cluster-inputs/terraform.json"
     elif [[ "$mode" == "management" ]]; then
-        echo "deploy/${ENVIRONMENT}/${TARGET_REGION}/pipeline-management-cluster-${MANAGEMENT_ID}-inputs/terraform.json"
+        echo "${DEPLOY_ROOT:-deploy/${ENVIRONMENT}}/${TARGET_REGION}/pipeline-management-cluster-${MANAGEMENT_ID}-inputs/terraform.json"
     else
         echo "ERROR: config_path_for_mode: unknown mode '$mode'" >&2
         return 1
@@ -403,7 +403,7 @@ config_path_for_mode() {
 }
 
 provisioner_config_path() {
-    echo "deploy/${ENVIRONMENT}/${TARGET_REGION}/pipeline-provisioner-inputs/terraform.json"
+    echo "${DEPLOY_ROOT:-deploy/${ENVIRONMENT}}/${TARGET_REGION}/pipeline-provisioner-inputs/terraform.json"
 }
 
 # Load terraform variables from deploy/ JSON config files.

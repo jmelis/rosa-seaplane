@@ -54,3 +54,6 @@ ephemeral-logs*
 # Dashboard (generated locally by ./dashboard/fetch-data.sh)
 dashboard/data.json
 tmp/
+
+# Source branches carry inputs only. Sector snapshots are built separately.
+/deploy/

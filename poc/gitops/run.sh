@@ -39,7 +39,7 @@ if (( ${#approval[@]} )) && [[ ${mode[0]:-} != --api && ${mode[0]:-} != --from-a
   exit 2
 fi
 set -- ${mode[@]+"${mode[@]}"} ${step[@]+"${step[@]}"} ${approval[@]+"${approval[@]}"}
-for tool in helm terraform git kubectl kind openssl go python3 curl; do
+for tool in helm terraform git kubectl kind openssl go python3 curl uv; do
   command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 here=$(cd "$(dirname "$0")" && pwd)
@@ -136,7 +136,7 @@ if [[ $dashboard == yes ]]; then
 fi
 echo "Inspect simulated applications with kubectl --kubeconfig '$KUBECONFIG' get applications.argoproj.io"
 echo "Inspect gates with kubectl --kubeconfig '$KUBECONFIG' get changetransferpolicies -o yaml"
-python3 -B -u "$here/simulate.py" "$cluster" "$@"
+uv run --no-project --python ">=3.13" --with PyYAML --with Jinja2 --with ruamel.yaml python -B -u "$here/simulate.py" "$cluster" "$@"
 if [[ $dashboard == yes ]]; then
   kill -0 "$dashboard_pid"
   curl -fsS 'http://127.0.0.1:8080/list?kind=PromotionStrategyDetails&namespace=default' |

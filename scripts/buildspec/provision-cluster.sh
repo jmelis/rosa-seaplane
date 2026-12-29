@@ -30,7 +30,7 @@ esac
 # the RC provides only DNS + OIDC (no EKS, ArgoCD or Platform API), so the RC skips
 # its bootstrap/readiness steps and the MC skips its RC-account registrations.
 REGIONAL_PLATFORM=$(jq -r 'if .enable_regional_platform == false then "false" else "true" end' \
-    "deploy/${ENVIRONMENT}/${TARGET_REGION}/pipeline-regional-cluster-inputs/terraform.json")
+    "${DEPLOY_ROOT:-deploy/${ENVIRONMENT}}/${TARGET_REGION}/pipeline-regional-cluster-inputs/terraform.json")
 echo "provision-cluster: enable_regional_platform=${REGIONAL_PLATFORM}"
 
 # ── Phase 0: Initialize exported variables ───────────────────────────────────

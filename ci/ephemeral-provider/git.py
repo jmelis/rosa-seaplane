@@ -367,6 +367,10 @@ class GitManager:
                 f"render.py failed (exit {result.returncode})\n"
                 f"stdout: {result.stdout}\nstderr: {result.stderr}"
             )
+        # These flat profiles are consumed directly from the ephemeral branch.
+        for profile in ("ephemeral", "mc-only"):
+            if (self.work_dir / "deploy" / profile).is_dir():
+                self._run_git("add", "-f", "--", f"deploy/{profile}")
         return self.push(
             message,
             force=force,
