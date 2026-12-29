@@ -4,15 +4,17 @@ Run GitOps Promoter against a disposable Kubernetes cluster and the project's [t
 
 ## Run locally
 
-Use Bash, Git, Python 3.10+, Go 1.27 or automatic toolchain download, OpenSSL, curl, kubectl, kind and a running Docker or Podman engine. The run needs network access for the pinned upstream code, Go modules and kind node image. Keep loopback ports 3333, 19000 and 19001 free.
+Use Bash, Git, Python 3.10+, Go 1.27 or automatic toolchain download, Terraform 1.5+, Helm 3 or 4, OpenSSL, curl, kubectl, kind and a running Docker or Podman engine. The run needs network access for the pinned upstream code, Go modules and kind node image. Keep loopback ports 3333, 19000 and 19001 free.
 
 ```bash
-# From the repository root
-./poc/gitops/run.sh
+# From a full checkout of gitops-poc-main
+./poc/gitops/run.sh --replay --step
 
 # With Podman
-KIND_EXPERIMENTAL_PROVIDER=podman ./poc/gitops/run.sh
+KIND_EXPERIMENTAL_PROVIDER=podman ./poc/gitops/run.sh --replay --step
 ```
+
+Use `--step` in a terminal to pause at each blocked promotion. The runner prints the active SHA and checks for every sector. It also prints commands for inspecting the temporary cluster in another terminal. Press Enter to advance the simulation. The runner verifies the block again before changing a signal. Omit `--step` to run unattended.
 
 By default the script copies the current Git commit into a temporary repository and generates two changes from [fixture.json](fixture.json). To replay the source history on `gitops-poc-main`, use a full checkout containing the baseline and both fixture changes and run `./poc/gitops/run.sh --replay`. Replay uses the last three first-parent commits that changed the fixture. It checks that the two changes match this experiment. Both modes are local. Neither pushes branches nor contacts GitHub to create PRs.
 
@@ -34,6 +36,15 @@ Read the `MERGE` lines in order. PR numbers reflect when PRs opened. A successfu
 
 Each simulated target has an active branch and a `-next` proposal. Each tree contains only `sector.json` and `hydrator.metadata`. The renderer merges flat values from global, environment, sector and region in that order. On unchanged targets, a Git note records the new source SHA without moving the proposal. This lets a healthy, unchanged integration sector pass a stage-only change through the ordering gate.
 
+## What runs after each promotion
+
+1. A local Python worker reads the sector snapshot at its merged Git revision. For each RC and MC, Terraform runs a real plan against [a provider-free fixture](prerequisites.tf). It has no resources. A failed precondition simulates a failed infrastructure prerequisite.
+2. On success the worker passes planned outputs as Helm values. It renders the vendored Seaplane API chart for an RC and kube-applier for an MC from the recorded source commit. The sample chart number is a release marker. The chart packages stay unchanged. The worker checks the rendered image, replicas and marker, then discards the manifests.
+3. The worker writes simulated sync revisions and health into Promoter's test Application CRD in kind. Promoter's own `ArgoCDCommitStatus` controller compares each Application with its local active branch. A separate inventory check verifies exactly which clusters reached that revision. One lagging MC leaves the sector pending even when its siblings have converged.
+4. Promoter evaluates those statuses and stub e2e results before merging the next local PR. A stage-only update demonstrates the Git note path for an unchanged upstream sector.
+
 ## Scope
 
-The controller, Git repository, PR merges and Kubernetes resources are real. The workload inputs, per-cluster Terraform and Argo CD observations, health and e2e signals are fixtures. The simulation runs one change at a time. It does not configure GitHub Apps, Tide, Konflux, Prow, soak or approval policy. It does not measure source-to-integration latency or test sustained traffic. The real deployment configuration and generated files remain untouched.
+The runner never applies a Terraform plan or installs a Helm release. The simulated Applications have no Argo CD reconciler. There are no AWS calls or real workload deployments. A single-source Application following a local test branch exercises Promoter's gate. Live Argo CD sync, immutable multi-source pinning, cloud pipelines, Konflux, Prow, Tide, soak and approval policy remain untested. This sequential experiment does not measure source-to-integration latency or behavior under sustained traffic.
+
+The example PRs on the fork mirror one local run. A separate driver copied the proposals and waited for local Promoter decisions before merging them on GitHub. It compared each merged Git tree and source SHA. The two systems produce different merge commits. The runner itself never publishes anything.

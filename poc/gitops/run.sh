@@ -7,10 +7,16 @@ unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 controller=''
 server=''
 created=''
-if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --replay) ]]; then
-  echo "Usage: $0 [--replay]" >&2
-  exit 2
-fi
+for option in "$@"; do
+  case "$option" in
+    --replay) ;;
+    --step) [[ -t 0 ]] || { echo "--step requires an interactive terminal" >&2; exit 2; } ;;
+    *) echo "Usage: $0 [--replay] [--step]" >&2; exit 2 ;;
+  esac
+done
+for tool in helm terraform git kubectl kind openssl go python3 curl; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/sector-poc.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
@@ -60,10 +66,10 @@ created=yes
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s \
   --image docker.io/kindest/node@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
 test "$(kubectl config current-context)" = "kind-$cluster"
-kubectl apply --server-side -f promoter/config/crd/bases/ >/dev/null
-kubectl wait --for=condition=Established --timeout=60s -f promoter/config/crd/bases/ >/dev/null
+kubectl apply --server-side -f promoter/config/crd/bases/ -f promoter/test/external_crds/argoproj.io_applications.yaml >/dev/null
+kubectl wait --for=condition=Established --timeout=60s -f promoter/config/crd/bases/ -f promoter/test/external_crds/argoproj.io_applications.yaml >/dev/null
 sed -e 's/^  name: controller-configuration$/  name: promoter-controller-configuration/' \
-    -e 's/watchLocalApplications: true/watchLocalApplications: false/' -e 's/requeueDuration: "5m"/requeueDuration: "2s"/' \
+    -e 's/requeueDuration: "5m"/requeueDuration: "2s"/' \
     promoter/config/config/controllerconfiguration.yaml | kubectl apply -f -
 
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
@@ -91,4 +97,6 @@ PATH="$work/promoter/hack/git:$PATH" SSL_CERT_FILE="$work/ca.pem" GIT_SSL_CAINFO
   ./controller controller --metrics-bind-address=0 --health-probe-bind-address=0 \
   --zap-log-level=info > controller.log 2>&1 &
 controller=$!
-python3 -u "$here/simulate.py" "$cluster" "$@"
+echo "Inspect simulated applications with kubectl --kubeconfig '$KUBECONFIG' get applications.argoproj.io"
+echo "Inspect gates with kubectl --kubeconfig '$KUBECONFIG' get changetransferpolicies -o yaml"
+python3 -B -u "$here/simulate.py" "$cluster" "$@"

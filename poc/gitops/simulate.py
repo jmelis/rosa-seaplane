@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from urllib.request import urlopen
 
+from pipeline import pipeline
+
 HERE = Path(__file__).resolve().parent
 REPO = Path("data/github/demo/deploy.git")
 SOURCE = "gitops-poc-main"
@@ -146,7 +148,7 @@ def policies():
 
 
 def gates(target, phase):
-    keys = ["health", "deployed"]
+    keys = ["argocd-health", "deployed"]
     if target in (INT, STAGE):
         keys.append("e2e")
     return dict.fromkeys(keys, phase)
@@ -163,6 +165,8 @@ def blocked(target, sha, key, expected, downstream, previous, reason):
     proposal = git("rev-parse", downstream + "-next")
     required = gates(target, "success")
     required[key] = expected
+    if key == "deployed":
+        required["argocd-health"] = "pending"
 
     def observed():
         states = policies()
@@ -190,27 +194,15 @@ def blocked(target, sha, key, expected, downstream, previous, reason):
     assert observed() and git("rev-parse", downstream) == previous
     print(f"BLOCK  {reason} → {downstream} stayed put")
 
-
-def converge(sha, old, failing=None):
-    """Simulate independent Terraform and Argo CD observations per cluster."""
-    regions = json.loads(git("show", sha + ":sector.json"))["regions"]
-    observations = {}
-    for region, entry in regions.items():
-        for role in ["rc", *(f"mc-{n + 1}" for n in range(entry["mcs"]))]:
-            cluster = f"{region}/{role}"
-            terraform = old if cluster == failing else sha
-            argo = sha if terraform == sha else old
-            observations[cluster] = (terraform, argo)
-    if failing:
-        assert observations[failing] == (old, old)
-        assert all(
-            state == (sha, sha) for k, state in observations.items() if k != failing
+    for branch, status in sorted(policies().items()):
+        checks = ", ".join(
+            f"{e['key']}={e['phase']}"
+            for e in status["active"].get("commitStatuses", [])
         )
-    return (
-        "success"
-        if all(state == (sha, sha) for state in observations.values())
-        else "pending"
-    )
+        print(f"  {branch}  {status['active']['hydrated']['sha'][:8]}  {checks}")
+    if "--step" in sys.argv:
+        input("Press Enter to continue… ")
+        assert observed() and git("rev-parse", downstream) == previous
 
 
 def settled(active, dry):
@@ -288,7 +280,7 @@ def main():
     )
     base = git("rev-parse", SOURCE)
     print(f"Source branch {SOURCE} starts at {base}")
-    replay = sys.argv[2:] == ["--replay"]
+    replay = "--replay" in sys.argv[2:]
     if replay:
         revisions = git(
             "rev-list", "--first-parent", "-3", SOURCE, "--", FIXTURE
@@ -319,8 +311,12 @@ def main():
     for target in TARGETS:
         sha = active[target] = merged(target, proposed[target], dry)
         if target == FIRST:
-            receipt(FIRST, sha, "health", "success")
-            receipt(FIRST, sha, "deployed", converge(sha, old[FIRST], "eu-west-1/mc-2"))
+            receipt(
+                FIRST,
+                sha,
+                "deployed",
+                pipeline(git, REPO, sha, old[FIRST], "eu-west-1/mc-2"),
+            )
             blocked(
                 FIRST,
                 sha,
@@ -330,11 +326,17 @@ def main():
                 old[LAST],
                 "one MC failed Terraform",
             )
-            receipt(FIRST, sha, "deployed", converge(sha, old[FIRST]))
+            receipt(FIRST, sha, "deployed", pipeline(git, REPO, sha, old[FIRST]))
             continue
-        receipt(target, sha, "deployed", converge(sha, old[target]))
+        state = pipeline(
+            git,
+            REPO,
+            sha,
+            old[target],
+            health="Degraded" if target == STAGE else "Healthy",
+        )
+        receipt(target, sha, "deployed", state)
         if target == INT:
-            receipt(INT, sha, "health", "success")
             blocked(
                 INT, sha, "e2e", "pending", STAGE, old[STAGE], "missing integration e2e"
             )
@@ -351,19 +353,16 @@ def main():
             receipt(INT, sha, "e2e", "success")
         elif target == STAGE:
             receipt(STAGE, sha, "e2e", "success")
-            receipt(STAGE, sha, "health", "failure")
             blocked(
                 STAGE,
                 sha,
-                "health",
+                "argocd-health",
                 "failure",
                 FIRST,
                 old[FIRST],
                 "failed stage health",
             )
-            receipt(STAGE, sha, "health", "success")
-        else:
-            receipt(target, sha, "health", "success")
+            assert pipeline(git, REPO, sha, old[target]) == "success"
 
     wait("all active revisions healthy", lambda: settled(active, dry))
     config["environments"]["stage"]["values"]["replicas"] += 1
@@ -374,8 +373,9 @@ def main():
     previous = active[STAGE]
     active[STAGE] = merged(STAGE, proposed[STAGE], dry)
     assert previous != active[STAGE]
-    for key in gates(STAGE, "success"):
-        receipt(STAGE, active[STAGE], key, "success")
+    state = pipeline(git, REPO, active[STAGE], previous)
+    receipt(STAGE, active[STAGE], "deployed", state)
+    receipt(STAGE, active[STAGE], "e2e", "success")
     wait("all notes updated and stage healthy", lambda: settled(active, dry))
     assert {t: git("rev-parse", t) for t in TARGETS} == active
     pulls = sorted(api("pulls"), key=lambda p: p["mergedAt"])

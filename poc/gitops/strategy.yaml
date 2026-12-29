@@ -43,7 +43,7 @@ spec:
     name: order
   activeCommitStatuses:
     - key: deployed
-    - key: health
+    - key: argocd-health
   environments:
     - branch: environment/integration/s1
       autoMerge: true
@@ -57,3 +57,15 @@ spec:
       autoMerge: true
     - branch: environment/production/s2
       autoMerge: true
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: ArgoCDCommitStatus
+metadata:
+  name: applications
+spec:
+  key: argocd-health
+  promotionStrategyRef:
+    name: sectors
+  applicationSelector:
+    matchLabels:
+      experiment: sectors
