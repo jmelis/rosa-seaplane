@@ -1,0 +1,13 @@
+{
+  "regions": {
+    "us-west-2": {
+      "mcs": 1,
+      "values": {
+        "chart": 1,
+        "image": "v1",
+        "replicas": 2
+      }
+    }
+  },
+  "sector": "environment/stage/s1"
+}
