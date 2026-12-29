@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards-mc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+data:
+  mc-health.json: {{ .Files.Get "dashboards/mc/mc-health.json" | quote }}
+  hcp-slots.json: {{ .Files.Get "dashboards/mc/hcp-slots.json" | quote }}

@@ -1,0 +1,7 @@
+# Wrapper chart is ClusterIssuer + pull-secret only. The cert-manager operand
+# is inflated by Kustomize from the vendored local wrapper chart.
+jetstack-chart/
+patches/
+kustomization.yaml
+jetstack-values.yaml
+.git/

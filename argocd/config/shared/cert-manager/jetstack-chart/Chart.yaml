@@ -1,0 +1,9 @@
+apiVersion: v2
+name: jetstack-chart
+description: Local wrapper for rendering the vendored cert-manager dependency with Kustomize
+type: application
+version: 0.1.0
+dependencies:
+  - name: cert-manager
+    version: 1.19.6
+    repository: oci://quay.io/jetstack/charts

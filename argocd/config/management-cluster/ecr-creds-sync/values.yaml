@@ -1,0 +1,7 @@
+ecr-creds-sync:
+  # Enabled per environment via the ApplicationSet valuesObject.
+  enabled: false
+
+# Global values injected by the ArgoCD ApplicationSet valuesObject.
+global:
+  image_registry_account_id: ""

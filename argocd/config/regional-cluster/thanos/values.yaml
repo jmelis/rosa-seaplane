@@ -1,0 +1,186 @@
+# Injected by ApplicationSet at runtime — defaults here for helm lint only
+global:
+  cluster_type: ""
+  environment: ""
+  aws_region: ""
+  cluster_name: ""
+  aws_account_id: ""
+
+thanos:
+  namespace: thanos
+
+  # Credentials for private images used by operator-managed Thanos operands.
+  imagePullSecrets:
+    - name: pull-secret
+
+  # CMO Thanos operand on the existing thanos-operator CRs.
+  # Catalog: registry.redhat.io/openshift4/ose-thanos-rhel9:v4.20.0
+  # Operator concatenates baseImage:version (no separate digest field).
+  # Digest: RHSA-2026:95380 manifest list. Operator image stays RHOBS Konflux.
+  # Do not install CMO.
+  image:
+    repository: registry.redhat.io/openshift4/ose-thanos-rhel9
+    tag: v4.20.0@sha256:c786183d975a347894ba45f1b559d556d9d2efa35bc558a38dd9fc376ae9969c
+
+  # CMO ose-thanos-rhel9 USER is nobody. Operator container securityContext
+  # is runAsNonRoot: true with no runAsUser, which kubelet rejects for a
+  # named image user. 65534 is nobody on RHEL and matches CMO Thanos pods.
+  # Copied onto every operand CR (query, queryFrontend, receive, store,
+  # compact, ruler). Operator default fsGroup is 1001 (Bitnami); override it.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    fsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+
+  objectStore:
+    secretName: thanos-objstore-config
+
+  receive:
+    enabled: true
+    # The ThanosReceive CRD only permits replicationFactor values 1, 3, or 5.
+    replicas: 1
+    replicationFactor: 1
+    retention: 2h
+
+    additionalArgs:
+      - "--enable-auto-gomemlimit"
+      - "--auto-gomemlimit.ratio=0.9"
+      - "--tsdb.wal-compression"
+
+    tooFarInFutureTimeWindow: 5m
+
+    resources:
+      requests:
+        cpu: 700m
+        memory: 3Gi
+      limits:
+        memory: 6Gi
+
+    router:
+      replicas: 1
+      additionalArgs:
+        - "--receive.default-tenant-id=default-tenant"
+      resources:
+        requests:
+          cpu: 250m
+          memory: 1Gi
+        limits:
+          memory: 4Gi
+
+    storage:
+      size: 50Gi
+      storageClass: gp3
+
+  query:
+    enabled: true
+    replicas: 2
+
+    resources:
+      requests:
+        cpu: 1
+        memory: 1Gi
+      limits:
+        memory: 5Gi
+
+    frontend:
+      replicas: 1
+      resources:
+        requests:
+          cpu: 1
+          memory: 500Mi
+        limits:
+          memory: 5Gi
+
+  storeGateway:
+    enabled: true
+    replicas: 2
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+
+    storage:
+      size: 20Gi
+      storageClass: gp3
+
+  compactor:
+    enabled: true
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+
+    retentionResolutionRaw: 90d
+    retentionResolution5m: 180d
+    retentionResolution1h: 365d
+
+    storage:
+      size: 50Gi
+      storageClass: gp3
+
+  ruler:
+    enabled: true
+    replicas: 2
+    evaluationInterval: 1m
+    retention: 48h
+    alertmanagerURL: "http://monitoring-alertmanager.monitoring:9093"
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+    storage:
+      size: 10Gi
+      storageClass: gp3
+
+  serviceAccount:
+    name: thanos-operator
+    annotations: {}
+
+  kmsKeyArn: ""
+  targetGroup:
+    arn: ""
+    serviceName: thanos-receive-router-thanos-receive
+    port: 19291
+    targetType: ip
+  queryTargetGroup:
+    arn: ""
+    serviceName: thanos-query-frontend-thanos-query
+    port: 9090
+    targetType: ip
+  # SRE UI ALB — injected at runtime by ApplicationSet; empty when ALB is not deployed
+  sre:
+    targetGroup:
+      arn: ""
+# Operator subchart. Keep its fullname and namespace stable while folding the
+# former thanos-operator Argo CD application into this chart.
+thanos-operator:
+  fullnameOverride: thanos-operator
+  manager:
+    args:
+      - --leader-elect
+      - --metrics-secure
+      - --log.format=logfmt
+      - --log.level=debug
+      - --enable-feature=service-monitor
+      - --enable-feature=prometheus-rule
+      - --enable-feature=kube-resource-sync
+    image:
+      repository: quay.io/redhat-services-prod/rhobs-mco-tenant/rhobs-thanos-operator
+      tag: ba2f60f6dd16a29cab737328e6010c661e013bb1
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 256Mi

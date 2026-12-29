@@ -1,0 +1,32 @@
+{{- if .Values.thanos.storeGateway.enabled }}
+apiVersion: monitoring.thanos.io/v1alpha1
+kind: ThanosStore
+metadata:
+  name: thanos-store
+  namespace: {{ include "seaplane-thanos.namespace" . }}
+  labels:
+    {{- include "seaplane-thanos.labels" . | nindent 4 }}
+  annotations:
+    {{- include "seaplane-thanos.annotations" . | nindent 4 }}
+spec:
+  {{- include "thanos.operandImage" . | nindent 2 }}
+  imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 4 }}
+  replicas: {{ .Values.thanos.storeGateway.replicas }}
+  resourceRequirements:
+    requests:
+      cpu: {{ .Values.thanos.storeGateway.resources.requests.cpu }}
+      memory: {{ .Values.thanos.storeGateway.resources.requests.memory }}
+    limits:
+      memory: {{ .Values.thanos.storeGateway.resources.limits.memory }}
+  objectStorageConfig:
+    name: {{ .Values.thanos.objectStore.secretName }}
+    key: objstore.yml
+  shardingStrategy:
+    type: block
+  storage:
+    size: {{ .Values.thanos.storeGateway.storage.size }}
+    {{- if .Values.thanos.storeGateway.storage.storageClass }}
+    storageClass: {{ .Values.thanos.storeGateway.storage.storageClass }}
+    {{- end }}
+{{- end }}

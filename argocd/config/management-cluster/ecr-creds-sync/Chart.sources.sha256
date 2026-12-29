@@ -1,0 +1,2 @@
+# SHA-256 of the normalized uncompressed tar payload (gzip output can vary by toolchain).
+9224117ea686462d42d11dc7434e33594cec4c12e6aa1c792eecac6fdf55a862  charts/ecr-creds-sync-0.2.0.tgz
