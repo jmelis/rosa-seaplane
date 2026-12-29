@@ -3,8 +3,8 @@
     "us-west-2": {
       "mcs": 1,
       "values": {
-        "chart": 1,
-        "image": "v1",
+        "chart": 2,
+        "image": "v2",
         "replicas": 2
       }
     }
