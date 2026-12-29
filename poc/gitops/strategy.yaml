@@ -1,0 +1,59 @@
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: ScmProvider
+metadata:
+  name: local
+spec:
+  secretRef:
+    name: local-app
+  github:
+    domain: 127.0.0.1:19001
+    appID: 1
+    installationID: 2
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: GitRepository
+metadata:
+  name: deploy
+spec:
+  github:
+    owner: demo
+    name: deploy
+  scmProviderRef:
+    name: local
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: DependentsSuccessfulCommitStatus
+metadata:
+  name: order
+spec:
+  key: ordered
+  promotionStrategyRef:
+    name: sectors
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: PromotionStrategy
+metadata:
+  name: sectors
+spec:
+  gitRepositoryRef:
+    name: deploy
+  orderCommitStatusRef:
+    group: promoter.argoproj.io
+    kind: DependentsSuccessfulCommitStatus
+    name: order
+  activeCommitStatuses:
+    - key: deployed
+    - key: health
+  environments:
+    - branch: environment/integration/s1
+      autoMerge: true
+      activeCommitStatuses:
+        - key: e2e
+    - branch: environment/stage/s1
+      autoMerge: true
+      activeCommitStatuses:
+        - key: e2e
+    - branch: environment/production/s1
+      autoMerge: true
+    - branch: environment/production/s2
+      autoMerge: true
