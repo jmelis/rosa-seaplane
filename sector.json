@@ -3,6 +3,7 @@
     "us-west-2": {
       "mcs": 2,
       "values": {
+        "apiImage": "44d7a40689777e33e10d1b0e69f6572ed9649137@sha256:7e0d36145c1502dc6c22746494ad5e3605c77f7c716c687a5a79d24bbff00556",
         "chart": 2,
         "image": "v2",
         "replicas": 1
