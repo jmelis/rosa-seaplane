@@ -9,6 +9,7 @@ variable "cluster" {
     region   = string
     revision = string
     ready    = bool
+    zoa      = string
   })
 }
 
@@ -23,4 +24,9 @@ output "annotations" {
     condition     = var.cluster.ready
     error_message = "Simulated prerequisite failure for ${var.cluster.name}."
   }
+}
+
+
+output "infrastructure" {
+  value = { revision = 1, zoa = var.cluster.zoa }
 }

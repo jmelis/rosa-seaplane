@@ -1,15 +1,17 @@
 """Drive a disposable Promoter installation. Run via run.sh."""
 
 import json
-import ssl
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from nudge import PIN, api_tag, build
-from pipeline import pipeline
+from pipeline import MC, RC, pipeline
+from signals import Monitor
+from tide import Tide
 
 HERE = Path(__file__).resolve().parent
 REPO = Path("data/github/demo/deploy.git")
@@ -34,19 +36,21 @@ def git(*args, data=None):
     return run("git", "--git-dir", REPO, *args, data=data)
 
 
-def api(path, body=None):
+def api(path, body=None, method=None):
     data = None if body is None else json.dumps(body).encode()
-    with urlopen("http://127.0.0.1:19000/api/" + path, data, timeout=5) as response:
+    with urlopen(
+        Request("http://127.0.0.1:19000/api/" + path, data, method=method), timeout=10
+    ) as response:
         return json.loads(response.read() or b"null")
 
 
 def wait(description, condition):
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         result = condition()
         if result:
             return result
-        time.sleep(0.5)
+        time.sleep(0.25)
     raise TimeoutError(description)
 
 
@@ -60,7 +64,12 @@ def render(config):
             for region, entry in sector["regions"].items():
                 values = config["defaults"].copy()
                 for layer in (environment, sector, entry):
-                    values.update(layer.get("values", {}))
+                    overrides = layer.get("values", {})
+                    if {"image", "apiImage", "zoa", "chart"}.intersection(overrides):
+                        raise ValueError(
+                            f"Pins must be global. Check {branch} {region}"
+                        )
+                    values.update(overrides)
                 regions[region] = {"values": values, "mcs": entry["mcs"]}
             snapshots[branch] = {"sector": branch, "regions": regions}
     return snapshots
@@ -82,22 +91,50 @@ def change(config, message):
     return dry
 
 
+@lru_cache(maxsize=256)
 def snapshots_at(dry):
     config = json.loads(git("show", f"{dry}:{FIXTURE}"))
     if git("ls-tree", "--name-only", dry, "--", PIN):
         config["defaults"]["apiImage"] = api_tag(
             json.loads(git("show", f"{dry}:{PIN}"))
         )
-    return render(config)
+    # Compare deployable definitions too. Exclude docs and tests from each tree.
+    paths = [RC, MC, "terraform", "poc/gitops/prerequisites.tf", "config/templates"]
+    entries = git("ls-tree", "-r", dry, "--", *paths).splitlines()
+
+    def fingerprint(roots):
+        import hashlib
+
+        chosen = []
+        for entry in entries:
+            path = entry.split("\t", 1)[1]
+            if (
+                path.startswith(roots)
+                and not path.endswith((".md", ".tftest.hcl"))
+                and "/tests/" not in path
+            ):
+                chosen.append(entry)
+        return hashlib.sha256("\n".join(chosen).encode()).hexdigest()
+
+    definitions = {
+        "terraform": fingerprint(("terraform/", "poc/gitops/prerequisites.tf")),
+        "charts": fingerprint((RC, MC, "config/templates/")),
+    }
+    snapshots = render(config)
+    for snapshot in snapshots.values():
+        snapshot["definitions"] = definitions
+    return snapshots
 
 
-def hydrate(dry, initial=False):
-    """Only initial seeding writes active refs. Promoter owns every later merge."""
+def hydrate(dry, initial=False, only=None):
+    """Publish proposals to the test SCM. Only seeding writes active refs directly."""
     snapshots = snapshots_at(dry)
     assert set(snapshots) == set(TARGETS)
     changed = {}
     metadata = json.dumps({"drySha": dry})
     for target, snapshot in snapshots.items():
+        if only is not None and target not in only:
+            continue
         proposal = target + "-next"
         content = json.dumps(snapshot, sort_keys=True, indent=2)
         if not initial and git("show", proposal + ":sector.json") == content:
@@ -110,19 +147,42 @@ def hydrate(dry, initial=False):
                     f"100644 blob {blob(content)}\tsector.json\n"
                 ),
             )
-            parents = [] if initial else ["-p", git("rev-parse", target)]
+            parents = []
+            if not initial:
+                active = git("rev-parse", target)
+                pending = git("rev-parse", proposal)
+                # Replacements descend from an outstanding PR head. Normal changes
+                # descend from the last merge, which already includes that head.
+                parent = (
+                    active if git("merge-base", active, pending) == pending else pending
+                )
+                parents = ["-p", parent]
             sha = git("commit-tree", tree, *parents, "-m", f"{target} at {dry}")
             if initial:
                 git("update-ref", f"refs/heads/{target}", sha)
-            git("update-ref", f"refs/heads/{proposal}", sha)
+                git("update-ref", f"refs/heads/{proposal}", sha)
+            else:
+                tide.publish(target, sha)
             changed[target] = sha
         git("notes", "--ref", NOTES, "add", "-f", "-m", metadata, sha)
+    if not initial:
+        receipts(
+            [
+                (
+                    t,
+                    h,
+                    "policy",
+                    "pending" if t in tide.review or t in tide.holds else "success",
+                )
+                for t, h in changed.items()
+            ]
+        )
     return changed
 
 
-def receipt(target, sha, key, phase):
+def status_object(target, sha, key, phase):
     label = target.replace("/", "-") + "-" + key
-    status = {
+    return {
         "apiVersion": "promoter.argoproj.io/v1alpha1",
         "kind": "CommitStatus",
         "metadata": {
@@ -137,18 +197,26 @@ def receipt(target, sha, key, phase):
             "description": label,
         },
     }
-    run("kubectl", "apply", "-f", "-", data=json.dumps(status))
 
-    def reported():
-        obj = json.loads(run("kubectl", "get", "commitstatus", label, "-o", "json"))
-        actual = obj.get("status", {})
-        return (
-            actual.get("observedGeneration") == obj["metadata"]["generation"]
-            and actual.get("sha") == sha
-            and actual.get("phase") == phase
+
+def receipts(rows):
+    if rows:
+        objects = [status_object(*row) for row in rows]
+        run(
+            "kubectl",
+            "apply",
+            "-f",
+            "-",
+            data=json.dumps({"apiVersion": "v1", "kind": "List", "items": objects}),
         )
 
-    wait(f"receipt {label} {phase} at {sha}", reported)
+
+def receipt(target, sha, key, phase):
+    receipts([(target, sha, key, phase)])
+
+
+def signals(target, sha, values):
+    receipts([(target, sha, k, v) for k, v in values.items()])
 
 
 def policies():
@@ -158,8 +226,30 @@ def policies():
     }
 
 
+tide = Tide(git, api, policies)
+
+
+def start(seed):
+    active = hydrate(seed, initial=True)
+    strategy = (HERE / "strategy.yaml").read_text()
+    if len(TARGETS) > 4:
+        extra = "".join(
+            f"    - branch: {t}\n      autoMerge: false\n" for t in TARGETS[4:]
+        )
+        strategy = strategy.replace(
+            "---\napiVersion: promoter.argoproj.io/v1alpha1\nkind: ArgoCDCommitStatus",
+            extra
+            + "---\napiVersion: promoter.argoproj.io/v1alpha1\nkind: ArgoCDCommitStatus",
+        )
+    for t in TARGETS:
+        tide.protect(t, ["policy", "ordered"])
+    run("kubectl", "apply", "-f", "-", data=strategy)
+    wait("baseline policies", lambda: len(policies()) == len(TARGETS))
+    return active
+
+
 def gates(target, phase):
-    keys = ["argocd-health", "deployed"]
+    keys = ["argocd-health", "deployed", "soak", "prometheus"]
     if target in (INT, STAGE):
         keys.append("e2e")
     return dict.fromkeys(keys, phase)
@@ -176,6 +266,8 @@ def blocked(target, sha, key, expected, downstream, previous, reason):
     proposal = git("rev-parse", downstream + "-next")
     required = gates(target, "success")
     required[key] = expected
+    if key in ("deployed", "argocd-health", "prometheus"):
+        required["soak"] = "pending"
     if key == "deployed":
         required["argocd-health"] = "pending"
 
@@ -185,7 +277,14 @@ def blocked(target, sha, key, expected, downstream, previous, reason):
         proposed = states.get(downstream, {}).get("proposed", {})
         return (
             matches(active, sha, required)
-            and matches(proposed, proposal, {"ordered": "pending"})
+            and matches(
+                proposed,
+                proposal,
+                {
+                    "ordered": "pending",
+                    "policy": "pending" if downstream in tide.review else "success",
+                },
+            )
             and any(
                 target in s.get("description", "")
                 and "commit statuses" in s["description"]
@@ -203,6 +302,7 @@ def blocked(target, sha, key, expected, downstream, previous, reason):
     # Allow another controller poll after the exact receipt has reconciled.
     time.sleep(3)
     assert observed() and git("rev-parse", downstream) == previous
+    assert not tide.candidate(downstream, proposal)
     print(f"BLOCK  {reason} → {downstream} stayed put")
 
     for branch, status in sorted(policies().items()):
@@ -227,7 +327,20 @@ def settled(active, dry):
     return True
 
 
-def merged(target, proposal, dry):
+def merged(target, proposal, dry, force=False):
+    assert json.loads(git("show", proposal + ":hydrator.metadata")) == {"drySha": dry}
+    assert (
+        json.loads(git("show", proposal + ":sector.json")) == snapshots_at(dry)[target]
+    )
+    assert git("ls-tree", "--name-only", proposal).splitlines() == [
+        "hydrator.metadata",
+        "sector.json",
+    ]
+    result = wait(
+        f"Tide eligibility for {target} {proposal[:8]}",
+        lambda: tide.merge(target, proposal, force),
+    )
+
     def find():
         return next(
             (
@@ -242,7 +355,7 @@ def merged(target, proposal, dry):
 
     pr = wait(f"merge of {target} at {dry}", find)
     sha = git("rev-parse", target)
-    assert sha == pr["mergeCommitSHA"]
+    assert sha == pr["mergeCommitSHA"] == result
     assert git("rev-parse", sha + "^{tree}") == git("rev-parse", proposal + "^{tree}")
     assert json.loads(git("show", sha + ":hydrator.metadata"))["drySha"] == dry
     assert git("ls-tree", "--name-only", sha).splitlines() == [
@@ -252,22 +365,6 @@ def merged(target, proposal, dry):
     assert json.loads(git("show", sha + ":sector.json")) == snapshots_at(dry)[target]
     print(f"MERGE  local PR #{pr['number']} → {target} at {sha[:8]} (source {dry[:8]})")
     return sha
-
-
-def nudge_request(method, path, **body):
-    request = Request(
-        "https://127.0.0.1:19001/api/v3/repos/demo/deploy/pulls" + path,
-        data=json.dumps(body).encode(),
-        headers={
-            "Authorization": "Bearer local-nudge",
-            "Content-Type": "application/json",
-        },
-        method=method,
-    )
-    with urlopen(
-        request, context=ssl.create_default_context(cafile="ca.pem"), timeout=15
-    ) as response:
-        return json.load(response)
 
 
 def local_nudge(checkout, base):
@@ -294,7 +391,22 @@ def local_nudge(checkout, base):
         recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
         previous = json.loads(git("show", f"{recorded}:{PIN}"))
         if revision == previous["revision"]:
-            base = git("rev-parse", recorded + "^1")
+            # Restore just the old pin. Later harness/config commits must survive.
+            git("read-tree", base)
+            previous_base = recorded + "^1"
+            if git("ls-tree", "--name-only", previous_base, "--", PIN):
+                old = git("rev-parse", previous_base + ":" + PIN)
+                git("update-index", "--cacheinfo", f"100644,{old},{PIN}")
+            else:
+                git("update-index", "--index-info", data=f"0 {'0' * 40}\t{PIN}\n")
+            base = git(
+                "commit-tree",
+                git("write-tree"),
+                "-p",
+                base,
+                "-m",
+                "Replay previous pin",
+            )
             git("update-ref", "refs/heads/" + SOURCE, base)
         else:
             run(
@@ -314,20 +426,15 @@ def local_nudge(checkout, base):
         "commit-tree", git("write-tree"), "-p", base, "-m", f"Nudge API to {revision}"
     )
     git("update-ref", "refs/heads/" + branch, head)
-    pr = nudge_request(
-        "POST", "", base=SOURCE, head=branch, title=f"Nudge API to {api_tag(pin)}"
-    )
     assert git("diff", "--name-only", base, head) == PIN
     assert json.loads(git("show", head + ":" + PIN)) == pin
-    merged_pr = nudge_request(
-        "PUT", f"/{pr['number']}/merge", sha=head, merge_method="merge"
-    )
-    assert merged_pr["merged"] and git("rev-parse", SOURCE) == merged_pr["sha"]
-    print(f"NUDGE  local PR #{pr['number']} merged")
-    return merged_pr["sha"]
+    merged_sha = tide.nudge(SOURCE, branch, base, head, f"Nudge API to {api_tag(pin)}")
+    assert git("rev-parse", SOURCE) == merged_sha
+    print("NUDGE  simulated Tide merged the verified digest")
+    return merged_sha
 
 
-def api_wave(dry):
+def api_wave(dry, started=None):
     seed = git("rev-parse", dry + "^1")
     assert git("diff", "--name-only", seed, dry) == PIN
     pin = json.loads(git("show", f"{dry}:{PIN}"))
@@ -341,7 +448,7 @@ def api_wave(dry):
             old = before[target]["regions"][region]["values"].copy()
             assert old.get("apiImage") != tag
             assert entry["values"] == {**old, "apiImage": tag}
-    promote(seed, dry)
+    promote(seed, dry, started)
     assert_order(TARGETS)
     print("PASS   one API digest through four sectors. All MC images unchanged.")
 
@@ -370,7 +477,7 @@ def main():
             "installations": [{"account": "demo", "id": 2}],
         },
     )
-    api(
+    repo = api(
         "repos",
         {
             "provider": "github",
@@ -379,6 +486,7 @@ def main():
             "defaultBranch": SOURCE,
         },
     )
+    tide.repo = repo["id"]
     git(
         "fetch",
         "--quiet",
@@ -388,10 +496,14 @@ def main():
     )
     base = git("rev-parse", SOURCE)
     print(f"Source branch {SOURCE} starts at {base}")
+    if any(mode in sys.argv for mode in ("--suite", "--scale", "--busy", "--overlap")):
+        import scenarios
+
+        return scenarios.execute(sys.modules[__name__], base)
     if "--from-api" in sys.argv:
-        return api_wave(
-            local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]), base)
-        )
+        started = time.monotonic()
+        dry = local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]), base)
+        return api_wave(dry, started)
     if "--api" in sys.argv:
         recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
         if not recorded:
@@ -429,54 +541,91 @@ def main():
     assert previous != active[STAGE]
     state = pipeline(git, REPO, active[STAGE], previous)
     receipt(STAGE, active[STAGE], "deployed", state)
-    receipt(STAGE, active[STAGE], "e2e", "success")
+    qualify(STAGE, active[STAGE])
     wait("all notes updated and stage healthy", lambda: settled(active, dry))
     assert {t: git("rev-parse", t) for t in TARGETS} == active
     assert_order([*TARGETS, STAGE])
     print("PASS   four sectors in order, then stage alone. Five local promotion PRs.")
 
 
-def promote(seed, dry):
-    old = hydrate(seed, initial=True)
-    run("kubectl", "apply", "-f", HERE / "strategy.yaml")
-    wait("baseline policies", lambda: len(policies()) == len(TARGETS))
+def measure(target, sha, ready=True, health="Healthy", alert=False):
+    snapshot = json.loads(git("show", sha + ":sector.json"))
+    assert snapshot["sector"] == target
+    samples = {
+        f"{reg}/{role}": True
+        for reg, info in snapshot["regions"].items()
+        for role in ["rc", *(f"mc-{n + 1}" for n in range(info["mcs"]))]
+    }
+    monitor = Monitor(frozenset(samples))
+    if alert:
+        samples[next(iter(samples))] = False
+    for minute in range(monitor.minutes + 1):
+        result = monitor.observe(sha, minute, ready, health, samples)
+    return result
 
+
+def qualify(target, sha):
+    values = measure(target, sha)
+    if target in (INT, STAGE):
+        values["e2e"] = "success"
+    signals(target, sha, values)
+
+
+def promote(seed, dry, started=None):
+    old = start(seed)
+    if "--approval" in sys.argv:
+        tide.review.add(STAGE)
     proposed = hydrate(dry)
     assert set(proposed) == set(TARGETS)
     active = {}
     for target in TARGETS:
+        if target in tide.review:
+            from scenarios import decision
+
+            head = proposed[target]
+            wait(
+                "approval is the last missing check",
+                lambda t=target, h=head: matches(
+                    policies()[t]["proposed"],
+                    h,
+                    {"ordered": "success", "policy": "pending"},
+                ),
+            )
+            assert not tide.candidate(target, head)
+            print("BLOCK  integration passed, stage needs approval on", head[:8])
+            decision(sys.modules[__name__], target, head, dry)
         sha = active[target] = merged(target, proposed[target], dry)
-        if target == FIRST:
-            receipt(
-                FIRST,
-                sha,
-                "deployed",
-                pipeline(git, REPO, sha, old[FIRST], "eu-west-1/mc-2"),
-            )
-            blocked(
-                FIRST,
-                sha,
-                "deployed",
-                "pending",
-                LAST,
-                old[LAST],
-                "one MC failed Terraform",
-            )
-            receipt(FIRST, sha, "deployed", pipeline(git, REPO, sha, old[FIRST]))
-            continue
-        state = pipeline(
-            git,
-            REPO,
+        health = "Degraded" if target == STAGE else "Healthy"
+        failed = "eu-west-1/mc-2" if target == FIRST else None
+        state = pipeline(git, REPO, sha, old[target], failed, health)
+        signals(
+            target,
             sha,
-            old[target],
-            health="Degraded" if target == STAGE else "Healthy",
+            {"deployed": state, **measure(target, sha, state == "success", health)},
         )
-        receipt(target, sha, "deployed", state)
         if target == INT:
+            if started is not None:
+                wait(
+                    "simulated integration readiness",
+                    lambda sha=sha: matches(
+                        policies()[INT]["active"],
+                        sha,
+                        {**gates(INT, "success"), "e2e": "pending"},
+                    ),
+                )
+                elapsed = time.monotonic() - started
+                print(
+                    f"TIMING {elapsed:.1f}s from API input to simulated integration readiness (local run only)"
+                )
+                assert elapsed < 210 * 60
             blocked(
                 INT, sha, "e2e", "pending", STAGE, old[STAGE], "missing integration e2e"
             )
             receipt(INT, old[INT], "e2e", "success")
+            wait(
+                "old e2e received",
+                lambda: tide.statuses(old[INT]).get("e2e") == "success",
+            )
             blocked(
                 INT,
                 sha,
@@ -485,6 +634,10 @@ def promote(seed, dry):
                 STAGE,
                 old[STAGE],
                 "green e2e on the old SHA",
+            )
+            receipt(INT, sha, "e2e", "failure")
+            blocked(
+                INT, sha, "e2e", "failure", STAGE, old[STAGE], "failed integration e2e"
             )
             receipt(INT, sha, "e2e", "success")
         elif target == STAGE:
@@ -499,7 +652,29 @@ def promote(seed, dry):
                 "failed stage health",
             )
             assert pipeline(git, REPO, sha, old[target]) == "success"
-
+            signals(STAGE, sha, measure(STAGE, sha, alert=True))
+            blocked(
+                STAGE,
+                sha,
+                "prometheus",
+                "failure",
+                FIRST,
+                old[FIRST],
+                "synthetic Prometheus alert",
+            )
+            signals(STAGE, sha, measure(STAGE, sha))
+        elif target == FIRST:
+            blocked(
+                FIRST,
+                sha,
+                "deployed",
+                "pending",
+                LAST,
+                old[LAST],
+                "one MC failed Terraform",
+            )
+            assert pipeline(git, REPO, sha, old[FIRST]) == "success"
+            signals(FIRST, sha, {"deployed": "success", **measure(FIRST, sha)})
     wait("all active revisions healthy", lambda: settled(active, dry))
     return active
 

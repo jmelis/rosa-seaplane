@@ -1,8 +1,8 @@
 """Local plan and render stages. Only the test Application records go to kind."""
 
+import hashlib
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,12 +11,31 @@ RC = "argocd/config/regional-cluster/seaplane-api"
 MC = "argocd/config/management-cluster/kube-applier"
 
 
-def plan(cluster, region, sha, ready):
+TF = "poc/gitops/prerequisites.tf"
+BASE_TF = (HERE / "prerequisites.tf").read_text()
+INFRA_TF = BASE_TF.replace("revision = 1,", "revision = 2,")
+FEED_TF = INFRA_TF.replace(
+    "cluster_name = var.cluster.name",
+    'cluster_name = var.cluster.name\n    zone         = "zone-blue"',
+)
+
+
+def plan(cluster, region, sha, ready, program, zoa):
     # Isolate the fixture from the real Terraform roots, CLI settings and credentials.
     directory = Path("plan")
     directory.mkdir(exist_ok=True)
-    shutil.copyfile(HERE / "prerequisites.tf", directory / "main.tf")
-    inputs = {"name": cluster, "region": region, "revision": sha, "ready": ready}
+    if program not in (BASE_TF, INFRA_TF, FEED_TF):
+        raise ValueError(
+            "Only the three known resource-free Terraform fixtures are allowed"
+        )
+    (directory / "main.tf").write_text(program)
+    inputs = {
+        "zoa": zoa,
+        "name": cluster,
+        "region": region,
+        "revision": sha,
+        "ready": ready,
+    }
     (directory / "terraform.tfvars.json").write_text(json.dumps({"cluster": inputs}))
 
     (directory / "empty.tfrc").write_text("")
@@ -38,6 +57,7 @@ def plan(cluster, region, sha, ready):
             timeout=30,
         )
 
+    terraform("validate", "-no-color").check_returncode()
     result = terraform(
         "plan",
         "-input=false",
@@ -60,7 +80,38 @@ def plan(cluster, region, sha, ready):
     assert not planned.get("resource_changes")
     annotations = planned["planned_values"]["outputs"]["annotations"]["value"]
     assert annotations["git_revision"] == sha
-    return annotations
+    infra = planned["planned_values"]["outputs"]["infrastructure"]["value"]
+    assert infra["zoa"] == zoa
+    return annotations, infra
+
+
+def through_secret(cluster, annotations):
+    """The kind Secret only holds synthetic fixture annotations."""
+    secret = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": cluster, "annotations": annotations},
+    }
+    subprocess.run(
+        ["kubectl", "apply", "-f", "-"],
+        input=json.dumps(secret),
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=15,
+    )
+    result = json.loads(
+        subprocess.check_output(
+            ["kubectl", "get", "secret", cluster, "-o", "json"], text=True, timeout=15
+        )
+    )
+    fields = {
+        k: v
+        for k, v in result["metadata"]["annotations"].items()
+        if not k.startswith("kubectl.")
+    }
+    assert fields == annotations
+    return fields
 
 
 def helm(chart, values, annotations):
@@ -74,7 +125,13 @@ def helm(chart, values, annotations):
     options = {"global": annotations}
     if chart == RC:
         options["seaplane-api"] = {
-            "app": {"image": settings["image"]},
+            "app": {
+                "image": settings["image"],
+                "args": {
+                    "logLevel": values.get("logLevel", "info"),
+                    "logFormat": values.get("logFormat", "json"),
+                },
+            },
             "serviceAccount": {"annotations": {"poc.example.invalid/chart": release}},
             "deployment": settings["deployment"],
             "authz": {
@@ -132,7 +189,17 @@ def application(target, cluster, sha, health):
     }
 
 
-def pipeline(git, repo, sha, old, failing=None, health="Healthy"):
+def pipeline(
+    git,
+    repo,
+    sha,
+    old,
+    failing=None,
+    health="Healthy",
+    *,
+    evidence=None,
+    fail_apply=None,
+):
     snapshot = json.loads(git("show", sha + ":sector.json"))
     target = snapshot["sector"]
     dry = json.loads(git("show", sha + ":hydrator.metadata"))["drySha"]
@@ -156,28 +223,63 @@ def pipeline(git, repo, sha, old, failing=None, health="Healthy"):
         check=True,
     )
 
+    # Historical replays predate the current lab fixture. They always run the
+    # trusted local program. Definition experiments use an allowlisted Git blob.
+    program = git("show", dry + ":" + TF) + "\n" if evidence is not None else BASE_TF
     apps = []
     failed = []
     for region, entry in snapshot["regions"].items():
         for role in ["rc", *(f"mc-{n + 1}" for n in range(entry["mcs"]))]:
             cluster = f"{target.replace('/', '-')}-{region}-{role}"
-            annotations = plan(cluster, region, sha, f"{region}/{role}" != failing)
-            if annotations is None:
+            member = f"{region}/{role}"
+            planned = plan(
+                cluster,
+                region,
+                sha,
+                member != failing,
+                program,
+                entry["values"].get("zoa", "v1"),
+            )
+            apply_failed = fail_apply in (region, member)
+            if planned is None or apply_failed:
                 failed.append(f"{region}/{role}")
                 apps.append(application(target, cluster, old, "Healthy"))
-                print(f"  WAIT  {cluster} failed its plan, Argo CD stays at {old[:8]}")
+                phase = "simulated apply" if apply_failed else "plan"
+                print(
+                    f"  WAIT  {cluster} failed its {phase}, Argo CD stays at {old[:8]}"
+                )
                 continue
+            annotations, infra = planned
+            if evidence is not None:
+                annotations = through_secret(cluster, annotations)
             chart = RC if role == "rc" else MC
             rendered = helm(chart, entry["values"], annotations)
             if chart == MC and "apiImage" in entry["values"]:
                 original = entry["values"].copy()
                 original.pop("apiImage")
                 assert helm(chart, original, annotations) == rendered
+            if evidence is not None:
+                if chart == RC and "zone" in annotations:
+                    assert "zone-blue" in rendered
+                normalized = rendered.replace(sha, "REVISION")
+                evidence[cluster] = (
+                    infra,
+                    hashlib.sha256(normalized.encode()).hexdigest(),
+                )
             apps.append(application(target, cluster, sha, health))
             print(
                 f"  PLAN  {cluster} → Helm {Path(chart).name} → simulated {health} at {sha[:8]}"
             )
-    assert failed == ([failing] if failing else [])
+    expected_failures = [failing] if failing else []
+    if fail_apply:
+        if "/" in fail_apply:
+            expected_failures = [fail_apply]
+        else:
+            expected_failures = [fail_apply + "/rc"] + [
+                f"{fail_apply}/mc-{n + 1}"
+                for n in range(snapshot["regions"][fail_apply]["mcs"])
+            ]
+    assert failed == expected_failures
     # Promoter's test CRD has no status subresource. No Argo CD controller runs here.
     subprocess.run(
         ["kubectl", "apply", "-f", "-"],
@@ -208,8 +310,8 @@ def pipeline(git, repo, sha, old, failing=None, health="Healthy"):
         if a["spec"]["source"]["targetRevision"] == target
     }
     expected = {a["metadata"]["name"]: sha for a in apps}
-    if failing:
-        stalled = target.replace("/", "-") + "-" + failing.replace("/", "-")
+    for member in failed:
+        stalled = target.replace("/", "-") + "-" + member.replace("/", "-")
         expected[stalled] = old
     assert observed == expected, (observed, expected)
     return "pending" if failed else "success"

@@ -37,26 +37,37 @@ metadata:
 spec:
   gitRepositoryRef:
     name: deploy
+  pullRequest:
+    labels:
+      expression: |
+        (len(Status.Proposed.CommitStatuses) == len(Spec.ProposedCommitStatuses) &&
+         all(Status.Proposed.CommitStatuses, {.Phase == 'success'}))
+          ? ['lgtm', 'approved']
+          : []
+  proposedCommitStatuses:
+    - key: policy
   orderCommitStatusRef:
     group: promoter.argoproj.io
     kind: DependentsSuccessfulCommitStatus
     name: order
   activeCommitStatuses:
     - key: deployed
+    - key: prometheus
+    - key: soak
     - key: argocd-health
   environments:
     - branch: environment/integration/s1
-      autoMerge: true
+      autoMerge: false
       activeCommitStatuses:
         - key: e2e
     - branch: environment/stage/s1
-      autoMerge: true
+      autoMerge: false
       activeCommitStatuses:
         - key: e2e
     - branch: environment/production/s1
-      autoMerge: true
+      autoMerge: false
     - branch: environment/production/s2
-      autoMerge: true
+      autoMerge: false
 ---
 apiVersion: promoter.argoproj.io/v1alpha1
 kind: ArgoCDCommitStatus

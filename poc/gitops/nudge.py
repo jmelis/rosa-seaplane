@@ -55,7 +55,21 @@ def image(layout, checkout, arch, revision, title):
         ],
         cwd=checkout / "seaplane-api",
         env={
-            **os.environ,
+            **{
+                k: os.environ[k]
+                for k in (
+                    "PATH",
+                    "HOME",
+                    "TMPDIR",
+                    "GOCACHE",
+                    "GOMODCACHE",
+                    "GOMAXPROCS",
+                    "GOTOOLCHAIN",
+                    "GOPROXY",
+                    "GOPATH",
+                )
+                if k in os.environ
+            },
             "GOOS": "linux",
             "GOARCH": arch,
             "CGO_ENABLED": "0",

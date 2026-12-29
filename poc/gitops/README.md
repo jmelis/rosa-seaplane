@@ -1,67 +1,69 @@
-# Sector promotion experiment
+# Watch GitOps Promoter advance a change
 
-Run GitOps Promoter against a disposable Kubernetes cluster and the project's [test GitHub server](https://github.com/argoproj-labs/gitops-promoter/tree/v0.51.0/test/scmserver). The controller opens and merges real Git PRs in a temporary local repository. No GitHub token, AWS credentials or access to a deployed cluster is needed.
+Run [GitOps Promoter v0.51.0](https://github.com/argoproj-labs/gitops-promoter/tree/v0.51.0) on a disposable kind cluster with the project's GitHub test server. The controller opens PRs, evaluates signals and changes labels. A separate [Tide simulation](tide.py) performs the merges on that local server. **This runner never writes to GitHub or AWS and never installs a ROSA workload.**
 
-## Run locally
+## Try the dashboard
 
-Use Bash, Git, Python 3.10+, Go 1.27 or automatic toolchain download, Terraform 1.5+, Helm 3 or 4, OpenSSL, curl, kubectl, kind and a running Docker or Podman engine. The run needs network access for the pinned upstream code, Go modules and kind node image. Keep loopback ports 3333, 19000 and 19001 free.
-
-```bash
-# From a full checkout of gitops-poc-main
-./poc/gitops/run.sh --replay --step
-
-# With Podman
-KIND_EXPERIMENTAL_PROVIDER=podman ./poc/gitops/run.sh --replay --step
-```
-
-Use `--step` in a terminal to pause at each blocked promotion. The runner prints the active SHA and checks for every sector. It also prints commands for inspecting the temporary cluster in another terminal. Press Enter to advance the simulation. The runner verifies the block again before changing a signal. Omit `--step` to run unattended.
-
-By default the script copies the current Git commit into a temporary repository and generates two changes from [fixture.json](fixture.json). To replay the source history on `gitops-poc-main`, use a full checkout containing the baseline and both fixture changes and run `./poc/gitops/run.sh --replay`. Replay uses the last three first-parent commits that changed the fixture. It checks that the two changes match this experiment. Both modes are local. Neither pushes branches nor contacts GitHub to create PRs.
-
-The runner builds Promoter v0.51.0 with its webhook listener restricted to loopback. It creates a unique kind cluster, private kubeconfig and disposable GitHub App key. It removes the cluster and temporary directory on exit. The controller polls every two seconds and uses its own automatic merge feature. No Argo CD installation is needed.
-
-## Start with an API merge
-
-For a complete local run, use a trusted sibling checkout of `rosa-seaplane-api` with its local `gitops-poc-main` branch at the example merge. The checked-out branch and uncommitted changes are ignored. The API change adds an OCI image title to `seaplane-api/Containerfile`.
+Start in a full checkout of the `gitops-poc-main` branch. Use Bash, Python 3.10+, Git, Go 1.27 or toolchain auto-download, Terraform 1.5+, Helm, OpenSSL, curl, kubectl, kind and running Podman or Docker. The dashboard also needs Node.js, npm and an amd64 or arm64 kind node. The first run downloads pinned Promoter source, Go modules, the kind node image and, for the dashboard, UI dependencies and the extension API image. Allow time for compilation. The runner needs loopback ports 3333, 19000 and 19001. The dashboard adds 8080. Run one experiment at a time.
 
 ```bash
-KIND_EXPERIMENTAL_PROVIDER=podman ./poc/gitops/run.sh --from-api ../rosa-seaplane-api --step
+# Omit this export for Docker.
+export KIND_EXPERIMENTAL_PROVIDER=podman
+./poc/gitops/run.sh --overlap --dashboard --step
 ```
 
-The developer's API PR is the only input. The following steps run automatically. Omit `--step` to skip the pauses at simulated failures.
+Open [the native dashboard](http://127.0.0.1:8080) when the terminal announces it. Choose `default / sectors`. Each Promoter environment is one sector. Watch integration and stage, particularly their active revisions, proposed heads, `ordered`, `policy` and `soak` checks. Follow the prompts in the terminal. The test SCM implements a GitHub API and has no GitHub web UI.
 
-1. [The build](nudge.py) checks out the API merge by SHA, compiles the real Go API for Linux amd64 and arm64 and creates a local OCI image index. Its two scratch images include the title from the Containerfile and the merged revision. Nothing is pushed to a registry.
-2. A simulated Konflux nudge opens a PR against the temporary Seaplane repository. Automation checks that the only change is `poc/gitops/api-pin.json`, verifies the source SHA and digest and merges the exact PR head.
-3. Promoter sees four sector proposals at the Seaplane nudge merge. RC Helm renders use the API merge SHA and index digest. The MC chart keeps the original kube-applier image. Each cluster still reports the active sector merge it observed.
-4. Promoter waits for each sector to converge and the configured signals to pass. This mode stops after the four promotions.
+1. Approve A by typing `approve` followed by the displayed short proposal SHA. Enter by itself only advances inspection pauses.
+2. While integration soaks, B replaces the head of the same stage PR. Promoter must wait for new evidence. A simulated telemetry gap then restarts B's 30-minute clock.
+3. After the new soak passes, stage still waits. Approve B. The last production sector stays held through two updates, then receives the cumulative change.
+4. Watch the emergency path ship a queued change with an urgent fix during an upstream soak. A later bad setting is reverted in a newer source commit.
 
-Use `./poc/gitops/run.sh --api --step` to replay the latest recorded nudge on this branch without rebuilding or accessing the API checkout. The development build uses the local Go toolchain. Different toolchains can produce different digests. Rebuilding the same API input in the test server starts from the parent of the recorded nudge so a replay can show the PR again.
+With `--dashboard --step` the process waits after the final check. Press Enter to stop the server and delete its cluster. The runner prints inspection commands using the private kubeconfig. Without `--step` the harness supplies simulated approvals and advances the clock automatically. There is no permanent listener or public dashboard.
 
-## Original fixture scenarios
+## Follow an API merge
 
-A single source change updates an illustrative image version and chart together. Each [strategy](strategy.yaml) entry represents a sector. Each region has one RC and the number of MCs in the fixture.
+For the complete API path with one explicit approval before stage, use the example merge on the API fork. Its Containerfile adds the OCI image title consumed by the scratch build. The local branch reference is enough, even if the sibling working tree stays on `main`.
 
-| Merge order | Sector         | What the test checks before allowing the next merge                                                                                     |
-| ----------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| 1           | integration/s1 | Missing e2e and then a green result on the prior merge SHA both keep stage blocked.                                                     |
-| 2           | stage/s1       | Failing health keeps production blocked.                                                                                                |
-| 3           | production/s1  | Simulated Terraform failure on one MC keeps its Argo CD revision behind. The other clusters finish. The next sector waits for recovery. |
-| 4           | production/s2  | Both regions, including us-east-1, converge.                                                                                            |
-| 5           | stage/s1       | A second source change increases only the stage replica count. The other three active branches stay put.                                |
+```bash
+./poc/gitops/run.sh --from-api ../rosa-seaplane-api --approval --dashboard --step
+```
 
-Read the `MERGE` lines in order. PR numbers reflect when PRs opened. A successful run ends with `PASS`. The checks compare proposed and merged trees, source SHAs, reconciled statuses, open PR heads, the actual merge order and the final branch tips.
+Omit `--approval` to exercise fully automatic promotion. Both `--api` and `--from-api` accept this option. With `--step`, type `approve` and the displayed proposal SHA when prompted. Without `--step` the same gate receives a simulated decision. The nudge has its own check named `pin-verified`. The local worker supplies nudge labels after the digest-only diff check. The sector PRs use Promoter's order and policy checks.
 
-Each simulated target has an active branch and a `-next` proposal. Each tree contains only `sector.json` and `hydrator.metadata`. The renderer merges flat values from global, environment, sector and region in that order. On unchanged targets, a Git note records the new source SHA without moving the proposal. This lets a healthy, unchanged integration sector pass a stage-only change through the ordering gate.
+## Choose a run
 
-## What runs after each promotion
+| Command after `./poc/gitops/run.sh` | What runs                                                                                                                                                                                                                                 |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--from-api ../rosa-seaplane-api`   | Read the trusted sibling repo's local `gitops-poc-main` merge commit, build the API and submit a simulated Konflux nudge.                                                                                                                 |
+| `--api`                             | Replay the recorded digest nudge, skipping compilation of the API.                                                                                                                                                                        |
+| `--replay`                          | Replay the original fixture history, including a stage-only update. With no arguments, create equivalent temporary changes.                                                                                                               |
+| `--overlap`                         | Exercise approval, replacement, interrupted soak, hold, force and roll-forward recovery.                                                                                                                                                  |
+| `--suite`                           | Test the image with a real chart edit, isolated chart and Terraform edits, an output through a Secret, a Terraform pin, tooling, values, failure isolation and region membership.                                                         |
+| `--scale`                           | Process 24 inputs representing hourly changes. Integration takes every input. An explicit release window sends each third revision through all remaining sectors. Expect 64 local promotion PRs and 728 member observations.              |
+| `--busy`                            | Inject hourly source changes for a simulated day while other sectors are being measured. The next available receiver takes the latest qualified predecessor. Assert ordering, batching, progress and eventual convergence at revision 24. |
 
-1. A local Python worker reads the sector snapshot at its merged Git revision. For each RC and MC, Terraform runs a real plan against [a provider-free fixture](prerequisites.tf). It has no resources. A failed precondition simulates a failed infrastructure prerequisite.
-2. On success the worker passes planned outputs as Helm values. It renders the vendored Seaplane API chart for an RC and kube-applier for an MC from the recorded source commit. The sample chart number is a release marker. The chart packages stay unchanged. The worker checks the rendered image, replicas and marker, then discards the manifests.
-3. The worker writes simulated sync revisions and health into Promoter's test Application CRD in kind. Promoter's own `ArgoCDCommitStatus` controller compares each Application with its local active branch. A separate inventory check verifies exactly which clusters reached that revision. One lagging MC leaves the sector pending even when its siblings have converged.
-4. Promoter evaluates those statuses and stub e2e results before merging the next local PR. A stage-only update demonstrates the Git note path for an unchanged upstream sector.
+Add `--dashboard` to any run. Add `--step` in an interactive terminal for inspection pauses where provided. The scale tests have no approval prompts. For quick offline checks, run `python3 -B -m unittest discover -s poc/gitops`. A scenario failure exits nonzero. Read the `MERGE` lines in order. PR numbers follow opening order, which can differ from merge order.
 
-## Scope
+## What makes a PR eligible
 
-The runner never applies a Terraform plan or installs a Helm release. The simulated Applications have no Argo CD reconciler. AWS and its pipelines are excluded. The plan and render stages run locally. Prow is represented by synthetic e2e statuses. Konflux is simulated by the two-platform build and nudge. The production base images, build pipeline, signing, scanning and registry are excluded. A single-source Application following a local test branch exercises Promoter's gate. Live Argo CD sync, immutable multi-source pinning, Tide, soak and approval policy remain untested. This sequential experiment does not measure source-to-integration latency or behavior under sustained traffic.
+The [strategy](strategy.yaml) sets `autoMerge: false` everywhere. Promoter's `DependentsSuccessfulCommitStatus` checks sector order. Each sector proposal requires `ordered` and `policy` on its head. Only a complete green set earns `lgtm` and `approved` labels. The merge worker checks the source and destination, author, recorded base, current head, Promoter status and test SCM checks before requesting a merge by SHA. The test server also requires both checks. A configured approval belongs to a source, sector, exact head and tree. The approval budget is one per source revision in this simulation. A hold blocks its target until release.
 
-The example promotion PRs on the fork mirror local runs. A separate driver copied the proposals and waited for local Promoter decisions before merging them on GitHub. It compared each merged Git tree and source SHA. The two systems produce different merge commits. The runner itself never publishes anything.
+For an emergency, the worker still checks the head and forward ancestry. It temporarily removes required statuses for that one branch **inside the disposable test server** and restores them in a `finally` block. This demonstrates the effect of force. A production authorization mechanism, Prow jobs, real Tide queues and branch protection administration are outside this experiment.
+
+| Sector         | What must pass before moving onward                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| integration/s1 | All expected members at the sector commit, Argo CD health, simulated Prometheus health, soak and e2e. Missing, stale and failed e2e block stage. |
+| stage/s1       | Same checks. A Degraded Application and then a simulated alert each block production.                                                            |
+| production/s1  | Deployment, Argo CD health, simulated Prometheus health and soak. The failure experiment keeps one MC behind while siblings advance.             |
+| production/s2  | Final convergence of both regions including us-east-1. The suite also fails one region independently.                                            |
+
+Both scale modes use four production sectors of ten regions each, one RC and one MC per production region. The final sector contains us-east-1. Each real PR and set of checks is recorded on the local SCM. `--busy` uses virtual minutes, 20 minutes for deployment and 30 minutes for integration checks or 120 minutes for downstream checks. It serializes controller operations at each simulated event. These experiments do not measure hosted GitHub throttling or production throughput.
+
+## What the simulation actually builds
+
+- [The API builder](nudge.py) compiles Linux amd64 and arm64 binaries and creates a scratch OCI index with the source revision and title. The nudge changes only `poc/gitops/api-pin.json`. Repeating the same merge restores the prior pin in the temporary repo while retaining later Seaplane changes. Go toolchain differences can change the digest. The production registry, base images, signing and scanning are excluded.
+- [The renderer](simulate.py) merges flat global, environment, sector and region settings, most specific last. It includes fingerprints for the two chart trees, Terraform and config templates. This detects definition changes even with identical values. It conservatively treats a changed shared definition as relevant to all four sectors. An unchanged proposal gets a Git note instead of a new PR. Sector branches contain only `sector.json` and `hydrator.metadata`.
+- [The pipeline](pipeline.py) runs Terraform validate and plan against explicitly allowed, resource-free fixture programs. In the definition suite, it writes planned annotations to synthetic Secrets in kind, reads them back and renders vendored Helm charts from the recorded Git revision. It compares planned outputs and workload manifests with the previous version. The definition suite injects apply failure after the plan. API and replay modes inject a plan failure. No plan is applied and Helm output is discarded.
+- Synthetic Application records provide health and revision to the real `ArgoCDCommitStatus` controller. The harness independently verifies member inventory. Control, scale and value-only experiments skip per-member Terraform and Helm work. [The monitor](signals.py) evaluates synthetic per-member samples with an accelerated clock. Live Argo CD reconciliation and Prometheus queries are excluded.
+- The example PRs on the public forks were made by a one-off driver during an earlier experiment. Current runs are entirely local. Only `--from-api` prints `TIMING`. It measures local API input to simulated readiness. The real source-merge-to-ready objective still requires measurements from a live pipeline.
