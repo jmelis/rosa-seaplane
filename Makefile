@@ -176,7 +176,8 @@ helm-deps: ## Refresh Chart.lock and vendored tgz from Chart.yaml / Chart.source
 check-rendered-files: ## Validate generated inputs without committing them on the source branch
 	@uv run --no-cache scripts/render.py
 	@test -z "$$(git ls-files deploy/)" || { echo "Remove generated deploy/ from the source index"; exit 1; }
-	@uv run scripts/test_render.py -q
+	@uv run --no-project --python '>=3.13' --with 'PyYAML>=6' --with 'Jinja2>=3.1' --with 'ruamel.yaml>=0.18' --with 'pytest>=8' \
+		python -m pytest -q scripts/test_render.py scripts/test_check_e2e_pins.py poc/gitops
 	@echo "🔍 Checking config documentation..."
 	@uv run --no-cache scripts/render.py --check-docs
 

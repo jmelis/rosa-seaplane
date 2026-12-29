@@ -101,9 +101,10 @@ def test_source_only_base_and_new_region(tmp_path, monkeypatch):
     git("add", "config")
     git("commit", "-qm", "base")
     (tmp_path / "config/production/s2/eu-central-1.yaml").write_text("provision_mcs: {}\n")
-    (tmp_path / "config/production/s2/us-east-1.yaml").write_text(
-        "regional_cluster:\n  zoa_lambda_image_tag: new\n"
-    )
+    defaults = tmp_path / "config/defaults.yaml"
+    data = pins.load_yaml(defaults)
+    data["regional_cluster"]["zoa_lambda_image_tag"] = "new"
+    defaults.write_text(pins.yaml.safe_dump(data))
     old = pins.rendered_inputs(tmp_path / "base", "HEAD") / "production"
     current = pins.rendered_inputs(tmp_path / "now") / "production"
     pin = {"source": {"file": "config/defaults.yaml", "key": "regional_cluster.zoa_lambda_image_tag"}}
