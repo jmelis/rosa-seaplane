@@ -7,13 +7,25 @@ unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 controller=''
 server=''
 created=''
-for option in "$@"; do
-  case "$option" in
-    --replay) ;;
-    --step) [[ -t 0 ]] || { echo "--step requires an interactive terminal" >&2; exit 2; } ;;
-    *) echo "Usage: $0 [--replay] [--step]" >&2; exit 2 ;;
+mode=()
+step=()
+while (( $# )); do
+  case "$1" in
+    --step) [[ -t 0 ]] || { echo "--step requires an interactive terminal" >&2; exit 2; }
+            step=(--step) ;;
+    --replay|--api|--from-api)
+      if (( ${#mode[@]} )); then echo "Choose one simulation mode" >&2; exit 2; fi
+      mode=("$1")
+      if [[ $1 == --from-api ]]; then
+        source_dir=$(cd "${2:?Pass the path to the API checkout}" && pwd -P)
+        mode+=("$source_dir")
+        shift
+      fi ;;
+    *) echo "Usage: $0 [--replay | --api | --from-api DIR] [--step]" >&2; exit 2 ;;
   esac
+  shift
 done
+set -- ${mode[@]+"${mode[@]}"} ${step[@]+"${step[@]}"}
 for tool in helm terraform git kubectl kind openssl go python3 curl; do
   command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
@@ -76,7 +88,7 @@ export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME='Sector PoC' GIT_AUTHOR_EMAIL='demo@example.invalid'
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-./scmserver --data-dir "$work/data" --ca-out "$work/ca.pem" \
+./scmserver --token local-nudge --data-dir "$work/data" --ca-out "$work/ca.pem" \
   --admin-addr 127.0.0.1:19000 --github-addr 127.0.0.1:19001 \
   --gitlab-addr= --azuredevops-addr= --bitbucket-addr= --bitbucketdatacenter-addr= \
   --gitea-addr= --forgejo-addr= > server.log 2>&1 &
@@ -93,7 +105,7 @@ openssl genrsa -out local.pem 2048 2>/dev/null
 openssl rsa -in local.pem -pubout -out public.pem 2>/dev/null
 kubectl create secret generic local-app --from-file=githubAppPrivateKey=local.pem
 
-PATH="$work/promoter/hack/git:$PATH" SSL_CERT_FILE="$work/ca.pem" GIT_SSL_CAINFO="$work/ca.pem" \
+TMPDIR="$work" PATH="$work/promoter/hack/git:$PATH" SSL_CERT_FILE="$work/ca.pem" GIT_SSL_CAINFO="$work/ca.pem" \
   ./controller controller --metrics-bind-address=0 --health-probe-bind-address=0 \
   --zap-log-level=info > controller.log 2>&1 &
 controller=$!

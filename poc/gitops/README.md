@@ -20,7 +20,24 @@ By default the script copies the current Git commit into a temporary repository 
 
 The runner builds Promoter v0.51.0 with its webhook listener restricted to loopback. It creates a unique kind cluster, private kubeconfig and disposable GitHub App key. It removes the cluster and temporary directory on exit. The controller polls every two seconds and uses its own automatic merge feature. No Argo CD installation is needed.
 
-## What to look for
+## Start with an API merge
+
+For a complete local run, use a trusted sibling checkout of `rosa-seaplane-api` with its local `gitops-poc-main` branch at the example merge. The checked-out branch and uncommitted changes are ignored. The API change adds an OCI image title to `seaplane-api/Containerfile`.
+
+```bash
+KIND_EXPERIMENTAL_PROVIDER=podman ./poc/gitops/run.sh --from-api ../rosa-seaplane-api --step
+```
+
+The developer's API PR is the only input. The following steps run automatically. Omit `--step` to skip the pauses at simulated failures.
+
+1. [The build](nudge.py) checks out the API merge by SHA, compiles the real Go API for Linux amd64 and arm64 and creates a local OCI image index. Its two scratch images include the title from the Containerfile and the merged revision. Nothing is pushed to a registry.
+2. A simulated Konflux nudge opens a PR against the temporary Seaplane repository. Automation checks that the only change is `poc/gitops/api-pin.json`, verifies the source SHA and digest and merges the exact PR head.
+3. Promoter sees four sector proposals at the Seaplane nudge merge. RC Helm renders use the API merge SHA and index digest. The MC chart keeps the original kube-applier image. Each cluster still reports the active sector merge it observed.
+4. Promoter waits for each sector to converge and the configured signals to pass. This mode stops after the four promotions.
+
+Use `./poc/gitops/run.sh --api --step` to replay the latest recorded nudge on this branch without rebuilding or accessing the API checkout. The development build uses the local Go toolchain. Different toolchains can produce different digests. Rebuilding the same API input in the test server starts from the parent of the recorded nudge so a replay can show the PR again.
+
+## Original fixture scenarios
 
 A single source change updates an illustrative image version and chart together. Each [strategy](strategy.yaml) entry represents a sector. Each region has one RC and the number of MCs in the fixture.
 
@@ -45,6 +62,6 @@ Each simulated target has an active branch and a `-next` proposal. Each tree con
 
 ## Scope
 
-The runner never applies a Terraform plan or installs a Helm release. The simulated Applications have no Argo CD reconciler. There are no AWS calls or real workload deployments. A single-source Application following a local test branch exercises Promoter's gate. Live Argo CD sync, immutable multi-source pinning, cloud pipelines, Konflux, Prow, Tide, soak and approval policy remain untested. This sequential experiment does not measure source-to-integration latency or behavior under sustained traffic.
+The runner never applies a Terraform plan or installs a Helm release. The simulated Applications have no Argo CD reconciler. AWS and its pipelines are excluded. The plan and render stages run locally. Prow is represented by synthetic e2e statuses. Konflux is simulated by the two-platform build and nudge. The production base images, build pipeline, signing, scanning and registry are excluded. A single-source Application following a local test branch exercises Promoter's gate. Live Argo CD sync, immutable multi-source pinning, Tide, soak and approval policy remain untested. This sequential experiment does not measure source-to-integration latency or behavior under sustained traffic.
 
-The example PRs on the fork mirror one local run. A separate driver copied the proposals and waited for local Promoter decisions before merging them on GitHub. It compared each merged Git tree and source SHA. The two systems produce different merge commits. The runner itself never publishes anything.
+The example promotion PRs on the fork mirror local runs. A separate driver copied the proposals and waited for local Promoter decisions before merging them on GitHub. It compared each merged Git tree and source SHA. The two systems produce different merge commits. The runner itself never publishes anything.

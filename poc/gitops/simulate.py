@@ -1,12 +1,14 @@
 """Drive a disposable Promoter installation. Run via run.sh."""
 
 import json
+import ssl
 import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
+from nudge import PIN, api_tag, build
 from pipeline import pipeline
 
 HERE = Path(__file__).resolve().parent
@@ -72,6 +74,7 @@ def change(config, message):
     """Make a descendant of the checked-out fork commit in the test repo only."""
     parent = git("rev-parse", SOURCE)
     git("read-tree", parent)
+    git("update-index", "--index-info", data=f"0 {'0' * 40}\t{PIN}\n")
     content = blob(json.dumps(config, indent=2) + "\n")
     git("update-index", "--add", "--cacheinfo", f"100644,{content},{FIXTURE}")
     dry = git("commit-tree", git("write-tree"), "-p", parent, "-m", message)
@@ -79,10 +82,18 @@ def change(config, message):
     return dry
 
 
+def snapshots_at(dry):
+    config = json.loads(git("show", f"{dry}:{FIXTURE}"))
+    if git("ls-tree", "--name-only", dry, "--", PIN):
+        config["defaults"]["apiImage"] = api_tag(
+            json.loads(git("show", f"{dry}:{PIN}"))
+        )
+    return render(config)
+
+
 def hydrate(dry, initial=False):
     """Only initial seeding writes active refs. Promoter owns every later merge."""
-    config = json.loads(git("show", f"{dry}:{FIXTURE}"))
-    snapshots = render(config)
+    snapshots = snapshots_at(dry)
     assert set(snapshots) == set(TARGETS)
     changed = {}
     metadata = json.dumps({"drySha": dry})
@@ -238,12 +249,109 @@ def merged(target, proposal, dry):
         "hydrator.metadata",
         "sector.json",
     ]
-    assert (
-        json.loads(git("show", sha + ":sector.json"))
-        == render(json.loads(git("show", dry + ":" + FIXTURE)))[target]
-    )
+    assert json.loads(git("show", sha + ":sector.json")) == snapshots_at(dry)[target]
     print(f"MERGE  local PR #{pr['number']} → {target} at {sha[:8]} (source {dry[:8]})")
     return sha
+
+
+def nudge_request(method, path, **body):
+    request = Request(
+        "https://127.0.0.1:19001/api/v3/repos/demo/deploy/pulls" + path,
+        data=json.dumps(body).encode(),
+        headers={
+            "Authorization": "Bearer local-nudge",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    with urlopen(
+        request, context=ssl.create_default_context(cafile="ca.pem"), timeout=15
+    ) as response:
+        return json.load(response)
+
+
+def local_nudge(checkout, base):
+    """Simulate a post-merge Konflux build and automated nudge in the test SCM."""
+    revision = run(
+        "git",
+        "-C",
+        checkout,
+        "rev-parse",
+        "--verify",
+        f"refs/heads/{SOURCE}^{{commit}}",
+    )
+    if (
+        len(
+            run("git", "-C", checkout, "rev-list", "--parents", "-n1", revision).split()
+        )
+        != 3
+    ):
+        raise ValueError(f"Expected an API merge commit at {SOURCE}")
+    print(f"BUILD  API merge {revision} for linux/amd64 and linux/arm64")
+    pin = build(checkout, revision, Path("oci").resolve())
+    # Replaying the same input starts just before the recorded nudge.
+    if git("ls-tree", "--name-only", base, "--", PIN):
+        recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
+        previous = json.loads(git("show", f"{recorded}:{PIN}"))
+        if revision == previous["revision"]:
+            base = git("rev-parse", recorded + "^1")
+            git("update-ref", "refs/heads/" + SOURCE, base)
+        else:
+            run(
+                "git",
+                "-C",
+                checkout,
+                "merge-base",
+                "--is-ancestor",
+                previous["revision"],
+                revision,
+            )
+    git("read-tree", base)
+    contents = blob(json.dumps(pin, indent=2) + "\n")
+    git("update-index", "--add", "--cacheinfo", f"100644,{contents},{PIN}")
+    branch = "konflux/api-" + revision[:12]
+    head = git(
+        "commit-tree", git("write-tree"), "-p", base, "-m", f"Nudge API to {revision}"
+    )
+    git("update-ref", "refs/heads/" + branch, head)
+    pr = nudge_request(
+        "POST", "", base=SOURCE, head=branch, title=f"Nudge API to {api_tag(pin)}"
+    )
+    assert git("diff", "--name-only", base, head) == PIN
+    assert json.loads(git("show", head + ":" + PIN)) == pin
+    merged_pr = nudge_request(
+        "PUT", f"/{pr['number']}/merge", sha=head, merge_method="merge"
+    )
+    assert merged_pr["merged"] and git("rev-parse", SOURCE) == merged_pr["sha"]
+    print(f"NUDGE  local PR #{pr['number']} merged")
+    return merged_pr["sha"]
+
+
+def api_wave(dry):
+    seed = git("rev-parse", dry + "^1")
+    assert git("diff", "--name-only", seed, dry) == PIN
+    pin = json.loads(git("show", f"{dry}:{PIN}"))
+    tag = api_tag(pin)
+    print(f"API    {tag}")
+    print(f"NUDGE  Seaplane merge {dry}")
+    before = snapshots_at(seed)
+    after = snapshots_at(dry)
+    for target, snapshot in after.items():
+        for region, entry in snapshot["regions"].items():
+            old = before[target]["regions"][region]["values"].copy()
+            assert old.get("apiImage") != tag
+            assert entry["values"] == {**old, "apiImage": tag}
+    promote(seed, dry)
+    assert_order(TARGETS)
+    print("PASS   one API digest through four sectors. All MC images unchanged.")
+
+
+def assert_order(expected):
+    prs = [p for p in api("pulls") if p["target"] != SOURCE]
+    assert all(p.get("mergedAt") for p in prs)
+    assert [pr["target"] for pr in sorted(prs, key=lambda p: p["mergedAt"])] == list(
+        expected
+    )
 
 
 def main():
@@ -280,6 +388,15 @@ def main():
     )
     base = git("rev-parse", SOURCE)
     print(f"Source branch {SOURCE} starts at {base}")
+    if "--from-api" in sys.argv:
+        return api_wave(
+            local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]), base)
+        )
+    if "--api" in sys.argv:
+        recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
+        if not recorded:
+            raise ValueError("No API nudge recorded on this branch")
+        return api_wave(recorded)
     replay = "--replay" in sys.argv[2:]
     if replay:
         revisions = git(
@@ -295,16 +412,35 @@ def main():
         config = json.loads((HERE / "fixture.json").read_text())
         seed = change(config, "Seed the local baseline")
 
-    old = hydrate(seed, initial=True)
-    run("kubectl", "apply", "-f", HERE / "strategy.yaml")
-    wait("baseline policies", lambda: len(policies()) == len(TARGETS))
-
     config["defaults"]["chart"] += 1
     config["defaults"]["image"] = "v" + str(config["defaults"]["chart"])
     dry = (
         coupled if replay else change(config, "Update the image and its chart together")
     )
     assert json.loads(git("show", dry + ":" + FIXTURE)) == config
+    active = promote(seed, dry)
+    config["environments"]["stage"]["values"]["replicas"] += 1
+    dry = stage if replay else change(config, "Change only the stage replica count")
+    assert json.loads(git("show", dry + ":" + FIXTURE)) == config
+    proposed = hydrate(dry)
+    assert set(proposed) == {STAGE}
+    previous = active[STAGE]
+    active[STAGE] = merged(STAGE, proposed[STAGE], dry)
+    assert previous != active[STAGE]
+    state = pipeline(git, REPO, active[STAGE], previous)
+    receipt(STAGE, active[STAGE], "deployed", state)
+    receipt(STAGE, active[STAGE], "e2e", "success")
+    wait("all notes updated and stage healthy", lambda: settled(active, dry))
+    assert {t: git("rev-parse", t) for t in TARGETS} == active
+    assert_order([*TARGETS, STAGE])
+    print("PASS   four sectors in order, then stage alone. Five local promotion PRs.")
+
+
+def promote(seed, dry):
+    old = hydrate(seed, initial=True)
+    run("kubectl", "apply", "-f", HERE / "strategy.yaml")
+    wait("baseline policies", lambda: len(policies()) == len(TARGETS))
+
     proposed = hydrate(dry)
     assert set(proposed) == set(TARGETS)
     active = {}
@@ -365,22 +501,7 @@ def main():
             assert pipeline(git, REPO, sha, old[target]) == "success"
 
     wait("all active revisions healthy", lambda: settled(active, dry))
-    config["environments"]["stage"]["values"]["replicas"] += 1
-    dry = stage if replay else change(config, "Change only the stage replica count")
-    assert json.loads(git("show", dry + ":" + FIXTURE)) == config
-    proposed = hydrate(dry)
-    assert set(proposed) == {STAGE}
-    previous = active[STAGE]
-    active[STAGE] = merged(STAGE, proposed[STAGE], dry)
-    assert previous != active[STAGE]
-    state = pipeline(git, REPO, active[STAGE], previous)
-    receipt(STAGE, active[STAGE], "deployed", state)
-    receipt(STAGE, active[STAGE], "e2e", "success")
-    wait("all notes updated and stage healthy", lambda: settled(active, dry))
-    assert {t: git("rev-parse", t) for t in TARGETS} == active
-    pulls = sorted(api("pulls"), key=lambda p: p["mergedAt"])
-    assert [pr["target"] for pr in pulls] == [*TARGETS, STAGE]
-    print("PASS   four sectors in order, then stage alone. Five local promotion PRs.")
+    return active
 
 
 if __name__ == "__main__":

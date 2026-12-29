@@ -65,8 +65,9 @@ def plan(cluster, region, sha, ready):
 
 def helm(chart, values, annotations):
     region = annotations["aws_region"]
+    tag = values.get("apiImage", values["image"]) if chart == RC else values["image"]
     settings = {
-        "image": {"registry": "example.invalid", "tag": values["image"]},
+        "image": {"registry": "example.invalid", "tag": tag},
         "deployment": {"replicas": values["replicas"]},
     }
     release = f"demo-v{values['chart']}"
@@ -107,7 +108,10 @@ def helm(chart, values, annotations):
     assert release in manifests
     assert f"replicas: {values['replicas']}\n" in manifests
     image = "rosa-seaplane-api" if chart == RC else "rosa-seaplane-kube-applier"
-    assert f"example.invalid/{image}:{values['image']}" in manifests
+    assert f'example.invalid/{image}:{tag}"' in manifests
+    if chart == MC and "apiImage" in values:
+        assert values["apiImage"] not in manifests
+    return manifests
 
 
 def application(target, cluster, sha, health):
@@ -164,7 +168,11 @@ def pipeline(git, repo, sha, old, failing=None, health="Healthy"):
                 print(f"  WAIT  {cluster} failed its plan, Argo CD stays at {old[:8]}")
                 continue
             chart = RC if role == "rc" else MC
-            helm(chart, entry["values"], annotations)
+            rendered = helm(chart, entry["values"], annotations)
+            if chart == MC and "apiImage" in entry["values"]:
+                original = entry["values"].copy()
+                original.pop("apiImage")
+                assert helm(chart, original, annotations) == rendered
             apps.append(application(target, cluster, sha, health))
             print(
                 f"  PLAN  {cluster} → Helm {Path(chart).name} → simulated {health} at {sha[:8]}"
