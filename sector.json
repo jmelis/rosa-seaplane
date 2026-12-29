@@ -5,7 +5,7 @@
       "values": {
         "chart": 2,
         "image": "v2",
-        "replicas": 2
+        "replicas": 3
       }
     }
   },
