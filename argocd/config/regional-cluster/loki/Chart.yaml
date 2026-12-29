@@ -1,0 +1,19 @@
+apiVersion: v2
+name: loki
+description: Pull-secret, SA, TGB, and PDB for grafana/loki (operand is Kustomize helmCharts)
+type: application
+version: 0.2.0
+appVersion: "3.6.7"
+home: https://github.com/openshift-online/rosa-seaplane
+sources:
+  - https://github.com/openshift-online/rosa-seaplane
+  - https://github.com/grafana/loki
+  - https://grafana.github.io/helm-charts
+maintainers:
+  - name: ROSA Seaplane Team
+keywords:
+  - loki
+  - logs
+  - observability
+  - rosa
+  - eks

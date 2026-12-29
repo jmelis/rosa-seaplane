@@ -1,0 +1,65 @@
+{{- if .Values.thanos.receive.enabled }}
+apiVersion: monitoring.thanos.io/v1alpha1
+kind: ThanosReceive
+metadata:
+  name: thanos-receive
+  namespace: {{ include "seaplane-thanos.namespace" . }}
+  labels:
+    {{- include "seaplane-thanos.labels" . | nindent 4 }}
+  annotations:
+    {{- include "seaplane-thanos.annotations" . | nindent 4 }}
+spec:
+  ingesterSpec:
+    defaultObjectStorageConfig:
+      name: {{ .Values.thanos.objectStore.secretName }}
+      key: objstore.yml
+    {{- if .Values.thanos.receive.additionalArgs }}
+    additionalArgs:
+      {{- range .Values.thanos.receive.additionalArgs }}
+      - {{ . | quote }}
+      {{- end }}
+    {{- end }}
+    hashrings:
+      - name: default
+        {{- include "thanos.operandImage" . | nindent 8 }}
+        imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 10 }}
+        replicas: {{ .Values.thanos.receive.replicas }}
+        tsdbConfig:
+          retention: {{ .Values.thanos.receive.retention }}
+        {{- if .Values.thanos.receive.tooFarInFutureTimeWindow }}
+        tooFarInFutureTimeWindow: {{ .Values.thanos.receive.tooFarInFutureTimeWindow }}
+        {{- end }}
+        resourceRequirements:
+          requests:
+            cpu: {{ .Values.thanos.receive.resources.requests.cpu }}
+            memory: {{ .Values.thanos.receive.resources.requests.memory }}
+          limits:
+            memory: {{ .Values.thanos.receive.resources.limits.memory }}
+        storage:
+          size: {{ .Values.thanos.receive.storage.size }}
+          {{- if .Values.thanos.receive.storage.storageClass }}
+          storageClass: {{ .Values.thanos.receive.storage.storageClass }}
+          {{- end }}
+  routerSpec:
+    {{- include "thanos.operandImage" . | nindent 4 }}
+    imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 6 }}
+    replicas: {{ .Values.thanos.receive.router.replicas | default 1 }}
+    replicationFactor: {{ .Values.thanos.receive.replicationFactor }}
+    resourceRequirements:
+      requests:
+        cpu: {{ .Values.thanos.receive.router.resources.requests.cpu }}
+        memory: {{ .Values.thanos.receive.router.resources.requests.memory }}
+      limits:
+        memory: {{ .Values.thanos.receive.router.resources.limits.memory }}
+    {{- if .Values.thanos.receive.router.additionalArgs }}
+    additionalArgs:
+      {{- range .Values.thanos.receive.router.additionalArgs }}
+      - {{ . | quote }}
+      {{- end }}
+    {{- end }}
+    externalLabels:
+      receive: "true"
+      region: {{ .Values.global.aws_region | quote }}
+{{- end }}

@@ -1,0 +1,260 @@
+global:
+  environment: ""
+  cluster_name: ""
+  # Set from config (applications.management-cluster.global.sharedAccount): true where
+  # several clusters share the AWS account (ephemeral pools). Under global so the
+  # subchart's tpl'd config below can read it.
+  sharedAccount: false
+
+prometheus-yet-another-cloudwatch-exporter:
+  fullnameOverride: cloudwatch-exporter
+
+  image: 
+    registry: quay.io
+    repository: redhat-services-prod/rhobs-mco-tenant/rhobs-yace@sha256
+    tag: afe08ba6f7573e15b4f85de8632a21c01ea633d116d480a74d2cf5452431748a
+    pullPolicy: IfNotPresent
+
+  serviceAccount:
+    create: true
+    name: cloudwatch-exporter
+
+  configMap:
+    enabled: true
+
+  config: |
+    apiVersion: v1alpha1
+    sts-region: {{ .Values.global.aws_region }}
+    static:
+      - namespace: AWS/EKS
+        name: {{ .Values.global.cluster_name }}
+        regions:
+          - {{ .Values.global.aws_region }}
+        dimensions:
+          - name: ClusterName
+            value: {{ .Values.global.cluster_name }}
+        metrics:
+          - name: apiserver_storage_size_bytes
+            period: 120
+            length: 120
+            delay: 120
+            nilToZero: true
+            statistics: [Maximum]
+          - name: scheduler_schedule_attempts_total
+            period: 120
+            length: 120
+            delay: 120
+            nilToZero: true
+            statistics: [Sum]
+          - name: scheduler_pending_pods
+            period: 120
+            length: 120
+            delay: 120
+            nilToZero: true
+            statistics: [Sum]
+          - name: scheduler_pending_pods_UNSCHEDULABLE
+            period: 120
+            length: 120
+            delay: 120
+            nilToZero: true
+            statistics: [Sum]
+          - name: scheduler_pending_pods_GATED
+            period: 120
+            length: 120
+            delay: 120
+            nilToZero: true
+            statistics: [Sum]
+
+    discovery:
+      exportedTagsOnMetrics:
+        AWS/Lambda:
+          - Component
+          - HandlerMode
+          - Cluster
+        AWS/SQS:
+          - Component
+          - Cluster
+        ECS/ContainerInsights:
+          - Component
+          - Cluster
+      jobs:
+        - type: AWS/Lambda
+          regions:
+            - {{ .Values.global.aws_region }}
+          searchTags:
+            - key: Cluster
+              value: ^{{ .Values.global.cluster_name }}$
+          dimensionNameRequirements:
+            - FunctionName
+          period: 120
+          length: 120
+          delay: 120
+          metrics:
+            - name: Invocations
+              statistics: [Sum]
+              nilToZero: true
+            - name: Errors
+              statistics: [Sum]
+              nilToZero: true
+            - name: Throttles
+              statistics: [Sum]
+              nilToZero: true
+            - name: Duration
+              statistics: [Average, p99]
+              nilToZero: true
+            - name: ConcurrentExecutions
+              statistics: [Maximum]
+              nilToZero: true
+
+        - type: AWS/SQS
+          regions:
+            - {{ .Values.global.aws_region }}
+          searchTags:
+            - key: Cluster
+              value: ^{{ .Values.global.cluster_name }}$
+          period: 120
+          length: 120
+          delay: 120
+          metrics:
+            - name: ApproximateNumberOfMessagesVisible
+              statistics: [Maximum]
+              nilToZero: true
+            - name: ApproximateAgeOfOldestMessage
+              statistics: [Maximum]
+              nilToZero: true
+
+        - type: ECS/ContainerInsights
+          regions:
+            - {{ .Values.global.aws_region }}
+          searchTags:
+            - key: Component
+              value: ^zoa$
+            - key: Cluster
+              value: ^{{ .Values.global.cluster_name }}$
+          dimensionNameRequirements:
+            - ClusterName
+          period: 120
+          length: 120
+          delay: 120
+          metrics:
+            - name: TaskCount
+              statistics: [Maximum]
+              nilToZero: true
+
+    customNamespace:
+      - name: zoa
+        namespace: ZOA
+        regions:
+          - {{ .Values.global.aws_region }}
+        {{- if .Values.global.sharedAccount }}
+        # In shared AWS accounts (ephemeral), multiple clusters share one
+        # account. recentlyActiveOnly limits ListMetrics to metrics active
+        # in the last 3 hours, skipping stale series from torn-down clusters.
+        recentlyActiveOnly: true
+        {{- end }}
+        period: 120
+        length: 120
+        delay: 120
+        nilToZero: true
+        metrics:
+          - name: ExecutionCount
+            statistics: [Sum]
+          - name: GrantCount
+            statistics: [Sum]
+          - name: ExecutionDuration
+            statistics: [Average, p99]
+          - name: HttpRequestCount
+            statistics: [Sum]
+          - name: HttpRequestDuration
+            statistics: [Average, p99]
+          - name: RejectionCount
+            statistics: [Sum]
+          - name: ReconcilerDuration
+            statistics: [Average, p99]
+          - name: ReconcilerErrors
+            statistics: [Sum]
+          - name: ReconcilerLastRun
+            statistics: [Maximum]
+            nilToZero: false
+          - name: GCDuration
+            statistics: [Average, p99]
+            period: 600
+            length: 600
+          - name: GCErrors
+            statistics: [Sum]
+            period: 600
+            length: 600
+          - name: GCCleanedResources
+            statistics: [Sum]
+            period: 600
+            length: 600
+          - name: GCLastRun
+            statistics: [Maximum]
+            nilToZero: false
+            period: 600
+            length: 600
+          - name: ReaperDuration
+            statistics: [Average, p99]
+            period: 600
+            length: 600
+          - name: ReaperErrors
+            statistics: [Sum]
+            period: 600
+            length: 600
+          - name: ReaperLastRun
+            statistics: [Maximum]
+            nilToZero: false
+            period: 600
+            length: 600
+          - name: IdentityBridgeLookup
+            statistics: [Sum]
+          - name: CircuitBreakerStateChange
+            statistics: [Sum]
+
+  extraArgs:
+    fips: true
+    # How often YACE polls the CloudWatch API. Must match serviceMonitor.interval
+    # to avoid storing duplicate samples between refreshes.
+    scraping-interval: 120
+
+  serviceMonitor:
+    # Disabled — wrapper chart creates its own ServiceMonitor (templates/servicemonitor.yaml)
+    # to support Helm-templated metricRelabelings (subchart uses toYaml, not tpl).
+    enabled: false
+
+  # FedRAMP: non-root with read-only root filesystem
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+  aws:
+    role: ""
+
+# Wrapper ServiceMonitor config (see templates/servicemonitor.yaml).
+serviceMonitor:
+  enabled: true
+  # Must match extraArgs.scraping-interval to avoid redundant scrapes.
+  interval: 120s
+  metricRelabelings:
+    - action: labeldrop
+      regex: "instance|pod"
