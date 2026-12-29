@@ -1,0 +1,47 @@
+{{- if .Values.thanos.ruler.enabled }}
+apiVersion: monitoring.thanos.io/v1alpha1
+kind: ThanosRuler
+metadata:
+  name: thanos-ruler
+  namespace: {{ include "seaplane-thanos.namespace" . }}
+  labels:
+    {{- include "seaplane-thanos.labels" . | nindent 4 }}
+  annotations:
+    {{- include "seaplane-thanos.annotations" . | nindent 4 }}
+spec:
+  {{- include "thanos.operandImage" . | nindent 2 }}
+  imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 4 }}
+  replicas: {{ .Values.thanos.ruler.replicas | default 2 }}
+  queryLabelSelector:
+    matchLabels:
+      app.kubernetes.io/name: thanos-query
+  ruleConfigSelector:
+    matchLabels:
+      app.kubernetes.io/name: alerting-rules
+  alertmanagerURL: {{ .Values.thanos.ruler.alertmanagerURL | quote }}
+  alertLabelDrop:
+    - rule_replica
+  rulerMode:
+    type: Stateful
+    stateful:
+      objectStorageConfig:
+        name: {{ .Values.thanos.objectStore.secretName }}
+        key: objstore.yml
+      retention: {{ .Values.thanos.ruler.retention | default "48h" }}
+      externalLabels:
+        rule_replica: "$(NAME)"
+        region: {{ .Values.global.aws_region | quote }}
+  evaluationInterval: {{ .Values.thanos.ruler.evaluationInterval | default "1m" }}
+  resourceRequirements:
+    requests:
+      cpu: {{ .Values.thanos.ruler.resources.requests.cpu }}
+      memory: {{ .Values.thanos.ruler.resources.requests.memory }}
+    limits:
+      memory: {{ .Values.thanos.ruler.resources.limits.memory }}
+  storage:
+    size: {{ .Values.thanos.ruler.storage.size }}
+    {{- if .Values.thanos.ruler.storage.storageClass }}
+    storageClass: {{ .Values.thanos.ruler.storage.storageClass }}
+    {{- end }}
+{{- end }}

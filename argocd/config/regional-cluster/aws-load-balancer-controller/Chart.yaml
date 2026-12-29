@@ -1,0 +1,13 @@
+apiVersion: v2
+name: aws-load-balancer-controller
+description: AWS Load Balancer Controller — provides TargetGroupBinding CRDs for self-managed Karpenter clusters
+type: application
+version: 0.1.0
+
+dependencies:
+  - name: aws-load-balancer-controller
+    # Keep 1.17.1 until 3.x is tested with cert-manager-managed webhook certs.
+    # Version 3.6.2 caused intermittent serving-cert/caBundle mismatches during
+    # RC bootstrap (ROSAENG-75299).
+    version: 1.17.1
+    repository: https://aws.github.io/eks-charts

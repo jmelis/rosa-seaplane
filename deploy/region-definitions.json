@@ -1,0 +1,11 @@
+{
+  "eu-west-1": {
+    "aws_region": "eu-west-1",
+    "environment": "production",
+    "management_clusters": [
+      "mc01",
+      "mc02"
+    ],
+    "name": "production"
+  }
+}

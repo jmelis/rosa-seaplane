@@ -1,0 +1,45 @@
+# =============================================================================
+# Regional Cluster Infrastructure Configuration Template
+# =============================================================================
+# This file contains the configuration template for the regional cluster.
+#
+# IMPORTANT: Never commit terraform.tfvars to git - it's in .gitignore for security
+
+# Tagging Configuration
+# Application code for resource tagging and cost allocation
+app_code      = "APP001"
+
+# Service phase (development, staging, production)
+service_phase = "development"
+
+# Cost center identifier for billing and cost allocation
+cost_center   = "123"
+
+# =============================================================================
+# ArgoCD Bootstrap Configuration
+# =============================================================================
+# Git repository configuration for cluster bootstrap and ongoing management
+
+# Git repository URL containing cluster configuration
+repository_url    = "https://github.com/openshift-online/rosa-seaplane"
+
+# Git branch to use for cluster configuration (defaults to "main" if not specified)
+repository_branch = "main"
+
+# =============================================================================
+# Bastion Configuration (Optional)
+# =============================================================================
+# Enable ECS Fargate bastion for break-glass/development access to the cluster.
+# When enabled, creates a dedicated ECS cluster and task definition for bastion access.
+# See terraform/modules/bastion/README.md for usage instructions.
+
+# Enable bastion access (defaults to false)
+# enable_bastion = true
+
+# =============================================================================
+# API Gateway Configuration
+# =============================================================================
+# Configuration for the API Gateway that exposes the regional platform API.
+
+# AWS region name (required for API Gateway URL construction)
+region_name = "test"

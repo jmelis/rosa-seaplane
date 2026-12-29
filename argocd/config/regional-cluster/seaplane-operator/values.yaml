@@ -1,0 +1,44 @@
+global:
+  image_registry_account_id: ""
+
+seaplane-operator:
+  replicaCount: 2
+
+  image:
+    registry: ""
+    repository: rosa-seaplane-operator
+    tag: "9f6875e12b087783084e02f609c2984244e85afc@sha256:4aa7dfbf2dadb5c43ca45d2f3993ad3062ef7ffeaabcd614bcb414e08bcd3480"
+    pullPolicy: Always
+
+  installerRole:
+    formatVersion: 1
+    environmentId: ""
+    jumpRoleArn: ""
+    installerManagedPolicyArn: arn:aws:iam::aws:policy/service-role/ROSAInstallerPolicy
+    trustTemplateVersion: "1"
+    accountAccess:
+      tableArn: ""
+      tableRegion: ""
+
+  awsRegion: ""
+  baseDomain: ""
+
+  alertmanager:
+    url: http://monitoring-alertmanager.monitoring.svc:9093
+
+  postgres:
+    secretName: seaplane-db-dsn
+    secretKey: dsn
+
+  serviceAccount:
+    create: true
+    name: seaplane-operator
+    annotations: {}
+
+  resources:
+    limits:
+      cpu: 500m
+      memory: 256Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi

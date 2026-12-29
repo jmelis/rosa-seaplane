@@ -1,0 +1,256 @@
+# ExternalSecret refreshes pull-secret after ESO exists. Bootstrap Helm must
+# set this false: the ESO CRD is not installed yet. SkipDryRunOnMissingResource
+# is Argo CD-only and does not help helm upgrade --install.
+pullSecret:
+  externalSecret:
+    enabled: true
+
+# Direct ArgoCD configuration
+# This section will be passed to the upstream ArgoCD chart.
+#
+# ROSAENG-67992: pin GitOps 1.22 images onto argo-helm 10.9.6 (appVersion v3.5.3).
+# GitOps 1.22 ships Argo CD 3.5.3 / Dex 2.45.1. Chart 10.11.6 is v3.5.6 — do not
+# bump past 10.9.6 until a GitOps operand matches that appVersion. GitOps
+# operator is not installed on EKS. Redis HA uses the Red Hat Valkey and
+# generic HAProxy images.
+# Images: RHSA-2026:94584 (GitOps 1.22.3). See docs/argocd-redhat-images.md.
+argo-cd:
+  # High Availability configuration
+  ha:
+    enabled: true
+
+  global:
+    priorityClassName: system-cluster-critical
+    imagePullSecrets:
+      - name: pull-secret
+    # Chart concatenates repository:tag. Digest from RHSA-2026:94584 (amd64).
+    image:
+      repository: registry.redhat.io/openshift-gitops-1/argocd-rhel9
+      tag: v1.22.3@sha256:a4492e603ffa70327ac27094723819e55f2b2b038338eea8eac2e7c2f425a420
+
+  # Server configuration
+  server:
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+    pdb:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: server
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: server
+    resources:
+      limits:
+        cpu: 500m
+        memory: 512Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+
+  # Controller configuration
+  controller:
+    replicas: 2
+    pdb:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: application-controller
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: application-controller
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+      requests:
+        cpu: 500m
+        memory: 1Gi
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+
+  # Repo Server configuration
+  repoServer:
+    # Chart default is --update=none (GNU coreutils >= 9.3). GitOps argocd-rhel9
+    # is RHEL 9 (coreutils 8.32). -n is the same "do not overwrite" semantics.
+    copyutil:
+      extraArgs: "-n"
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+    pdb:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: repo-server
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: repo-server
+    resources:
+      limits:
+        cpu: 500m
+        memory: 512Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+
+  # ApplicationSet controller
+  applicationSet:
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+
+  # Dex configuration. GitOps 1.22 ships Dex 2.45.1 (matches chart 10.9.6).
+  dex:
+    image:
+      repository: registry.redhat.io/openshift-gitops-1/dex-rhel9
+      tag: v1.22.3@sha256:a6d9927bb83c40da1e1ddec30ac41e15c9c4ea98228d05e57468a4d5bd590d1b
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+  # Notifications controller
+  notifications:
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+  # Redis HA configuration (enabled via ha.enabled=true above).
+  # redis-ha is a subchart and does not inherit global.priorityClassName.
+  redis-ha:
+    enabled: true
+    replicas: 2
+    hardAntiAffinity: false
+    priorityClassName: system-cluster-critical
+    # Argo CD runs on EKS, so there is no restricted-v2 SCC to allocate a
+    # volume group. Keep a non-root group for writable emptyDir data/configs.
+    # Leave runAsUser unset so each Red Hat image's non-root default is used.
+    securityContext:
+      runAsUser: null
+      fsGroup: 1001
+      fsGroupChangePolicy: OnRootMismatch
+      runAsNonRoot: true
+    containerSecurityContext:
+      runAsUser: null
+      runAsNonRoot: true
+    image:
+      repository: registry.redhat.io/rhel9/valkey-8
+      # Valkey 9.9 build; the Kustomize operand supplies redis-cli compatibility.
+      # Catalog manifest-list digest for tag 9.9-1795268622.
+      tag: "9.9-1795268622@sha256:2a68e216f6d9afd5e0fdefda48129dc779e0caadddef9c443e8fa51edfde747d"
+      pullPolicy: IfNotPresent
+    imagePullSecrets:
+      - name: pull-secret
+    # Keep the optional community exporter disabled; it is not mirrored here.
+    exporter:
+      enabled: false
+    # redis-ha's config-init is a shell script init container, not a Redis
+    # server process. The Redis and Sentinel containers use these PATH commands.
+    redis:
+      customCommand:
+        - valkey-server
+      customArgs:
+        - /data/conf/redis.conf
+    sentinel:
+      customCommand:
+        - valkey-sentinel
+      customArgs:
+        - /data/conf/sentinel.conf
+    haproxy:
+      hardAntiAffinity: false
+      priorityClassName: system-cluster-critical
+      image:
+        repository: registry.access.redhat.com/hi/haproxy
+        # Catalog manifest-list digest for tag 3.0.32.
+        tag: "3.0.33@sha256:d40a6cf3d7c860de77b0d8a301a6b25cb50729775cabbb21fefe2c4c32ace26a"
+        pullPolicy: IfNotPresent
+      imagePullSecrets:
+        - name: pull-secret
+      # Hummingbird declares USER as the name "haproxy"; EKS requires a
+      # numeric runAsUser when runAsNonRoot is set.
+      securityContext:
+        runAsUser: 999
+        fsGroup: 1001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsNonRoot: true
+      containerSecurityContext:
+        runAsUser: 999
+        runAsNonRoot: true
+        readOnlyRootFilesystem: true
+
+  # redis key kept for non-HA mode reference (unused when ha.enabled=true)
+  redis:
+    resources:
+      limits:
+        cpu: 250m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+  # Redis Secret Init configuration
+  redisSecretInit:
+    enabled: false # Ref: https://github.com/argoproj/argo-helm/issues/2887
+
+  # Configuration parameters
+  configs:
+    params:
+      server.insecure: false
+    cm:
+      kustomize.buildOptions: --enable-helm
+
+  # SRE UI ALB — injected at runtime by ApplicationSet; empty when ALB is not deployed
+  sre:
+    targetGroup:
+      arn: ""
