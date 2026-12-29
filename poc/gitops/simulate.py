@@ -409,6 +409,30 @@ def assert_order(expected):
     )
 
 
+def replay_versions():
+    """Replay the original fixture changes, excluding its later deletion."""
+    fixture = "poc/gitops/fixture.json"
+    commits = git(
+        "log",
+        "--format=%H",
+        "--diff-filter=AM",
+        "--first-parent",
+        "-3",
+        SOURCE,
+        "--",
+        fixture,
+    ).splitlines()
+    history = [
+        json.loads(git("show", f"{commit}:{fixture}")) for commit in reversed(commits)
+    ]
+    versions = [
+        (v["defaults"]["chart"], v["environments"]["stage"]["values"]["replicas"])
+        for v in history
+    ]
+    assert len(versions) == 3, "Replay requires a full clone"
+    return versions
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Enable Python assertions for the simulation")
@@ -464,28 +488,7 @@ def main():
         )
     cfg = layout.load(REPO, base)
     layout.seed(cfg)
-    # Replay the historical *changes* on the current source layout.
-    versions = [(1, 2), (2, 2), (2, 3)]
-    if "--replay" in sys.argv:
-        fixture = "poc/gitops/fixture.json"
-        commits = git(
-            "rev-list",
-            "--diff-filter=AM",
-            "--first-parent",
-            "-3",
-            SOURCE,
-            "--",
-            fixture,
-        ).splitlines()
-        history = [
-            json.loads(git("show", f"{commit}:{fixture}"))
-            for commit in reversed(commits)
-        ]
-        versions = [
-            (v["defaults"]["chart"], v["environments"]["stage"]["values"]["replicas"])
-            for v in history
-        ]
-        assert len(versions) == 3, "Replay requires a full clone"
+    versions = replay_versions() if "--replay" in sys.argv else [(1, 2), (2, 2), (2, 3)]
 
     def revision(index, title):
         version, count = versions[index]

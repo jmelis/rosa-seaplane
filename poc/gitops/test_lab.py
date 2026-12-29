@@ -1,17 +1,59 @@
 """Offline gate regressions. Use python3 -m unittest from poc/gitops."""
 
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import layout
+import simulate
 from scenarios import decision
 from signals import Monitor
 from tide import Tide
 
 
 class RenderTest(unittest.TestCase):
+    def test_replay_skips_retired_fixture(self):
+        fixture = "poc/gitops/fixture.json"
+        identity = {
+            "GIT_AUTHOR_NAME": "Lab",
+            "GIT_AUTHOR_EMAIL": "lab@example.invalid",
+            "GIT_COMMITTER_NAME": "Lab",
+            "GIT_COMMITTER_EMAIL": "lab@example.invalid",
+        }
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.dict(os.environ, identity),
+            patch.object(simulate, "REPO", Path(work) / "lab.git"),
+        ):
+            simulate.run("git", "init", "--quiet", "--bare", simulate.REPO)
+            git = simulate.git
+            ref = "refs/heads/" + simulate.SOURCE
+            git(
+                "update-ref",
+                ref,
+                git("commit-tree", git("mktree", data=""), "-m", "Seed"),
+            )
+            expected = [(1, 2), (2, 2), (2, 3)]
+            for version, count in expected:
+                config = {
+                    "defaults": {"chart": version},
+                    "environments": {"stage": {"values": {"replicas": count}}},
+                }
+                layout.commit(
+                    git,
+                    simulate.SOURCE,
+                    "Historical change",
+                    {fixture: json.dumps(config)},
+                )
+            layout.commit(
+                git, simulate.SOURCE, "Switch to sector directories", {fixture: None}
+            )
+            self.assertEqual(simulate.replay_versions(), expected)
+
     def test_scoped_pins_rejected(self):
         for name in (
             "production/defaults.yaml",
