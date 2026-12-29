@@ -1,0 +1,260 @@
+# Injected by ApplicationSet at runtime — defaults here for helm lint only
+global:
+  aws_region: ""
+  management_clusters: ""
+
+grafana:
+  # Red Hat Hardened Image. 10.3 is the RHEL stream, not the Grafana version;
+  # the digest pins the catalog build. Verify its SBOM reports Grafana 12.4.x.
+  image:
+    registry: registry.redhat.io
+    repository: rhel10/grafana
+    tag: "10.3"
+    sha: "172af6db978bb10c8301f546025a9a5ace06c44177d2d23614f4caecd0887957"
+    pullPolicy: IfNotPresent
+    pullSecrets:
+      - pull-secret
+
+  # FedRAMP: non-root (UID/GID 472)
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 472
+    runAsGroup: 472
+    fsGroup: 472
+
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 472
+    seccompProfile:
+      type: RuntimeDefault
+
+  # Static password prevents ArgoCD out-of-sync diffs.
+  # Login form is disabled; this value is not used for access.
+  adminPassword: "admin"
+
+  serviceAccount:
+    create: true
+    name: grafana
+
+  "grafana.ini":
+    server:
+      root_url: "%(protocol)s://%(domain)s:%(http_port)s/"
+
+    security:
+      disable_gravatar: true
+
+    database:
+      type: sqlite3
+      path: /var/lib/grafana/grafana.db
+      wal: true
+
+    auth:
+      disable_login_form: true
+
+    "auth.anonymous":
+      enabled: true
+      org_role: Admin
+
+    "auth.basic":
+      enabled: false
+
+    users:
+      allow_sign_up: false
+      auto_assign_org_role: Admin
+      viewers_can_edit: true
+
+    analytics:
+      reporting_enabled: false
+      check_for_updates: false
+      check_for_plugin_updates: false
+
+    log:
+      mode: console
+      level: info
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 3000
+
+  persistence:
+    enabled: false
+
+  # SRE UI ALB — injected at runtime by ApplicationSet; empty when ALB is not deployed
+  sre:
+    targetGroup:
+      arn: ""
+
+  envFromConfigMaps:
+    - name: grafana-region-env
+
+  # Datasources are provisioned via the wrapper chart's
+  # templates/datasource-provisioning.yaml ConfigMap, mounted as a full
+  # directory at /etc/grafana/provisioning/datasources/. This avoids the
+  # permission-denied error that occurs with subPath mounts on the RHEL
+  # hardened image (the base image's provisioning directory is not readable
+  # by UID 472; a full volume mount replaces it with fsGroup ownership).
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  replicas: 1
+
+  # ---------------------------------------------------------------------------
+  # Static dashboard provisioning
+  # ---------------------------------------------------------------------------
+  # Dashboards are stored as JSON files in dashboards/ and rendered into
+  # ConfigMaps by the wrapper chart templates. The upstream Grafana chart mounts
+  # each ConfigMap at /var/lib/grafana/dashboards/<provider>/ via
+  # dashboardsConfigMaps, and dashboardProviders tells Grafana to provision
+  # from those directories.
+  #
+  # Previously-external dashboards (grafana.com IDs 1860, 7249, 6417) are
+  # vendored as static JSON in dashboards/external/. See the comment in
+  # templates/dashboards/external.yaml for exact revisions.
+  #
+  # This replaces the curl init container (download-dashboards) and the
+  # k8s-sidecar dashboard watcher.
+  # ---------------------------------------------------------------------------
+
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: argocd
+          orgId: 1
+          folder: ArgoCD
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/argocd
+        - name: infrastructure
+          orgId: 1
+          folder: Infrastructure
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/infrastructure
+        - name: logging
+          orgId: 1
+          folder: Logging
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/logging
+        - name: hcp
+          orgId: 1
+          folder: hcp
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/hcp
+        - name: mc
+          orgId: 1
+          folder: mc
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/mc
+        - name: rc
+          orgId: 1
+          folder: rc
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/rc
+        - name: zoa
+          orgId: 1
+          folder: ZOA
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/zoa
+        - name: external-node
+          orgId: 1
+          folder: External
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/external-node
+        - name: external-k8s
+          orgId: 1
+          folder: External
+          type: file
+          disableDeletion: true
+          allowUiUpdates: false
+          updateIntervalSeconds: 30
+          options:
+            path: /var/lib/grafana/dashboards/external-k8s
+
+  dashboardsConfigMaps:
+    argocd: grafana-dashboards-argocd
+    infrastructure: grafana-dashboards-infrastructure
+    logging: grafana-dashboards-logging
+    hcp: grafana-dashboards-hcp
+    mc: grafana-dashboards-mc
+    rc: grafana-dashboards-rc
+    zoa: grafana-dashboards-zoa
+    external-node: grafana-dashboards-external-node
+    external-k8s: grafana-dashboards-external-k8s
+
+  # Mount the unified datasource-provisioning ConfigMap as a full directory.
+  # A directory mount (no subPath) replaces the base image's directory with
+  # one owned by fsGroup (472), avoiding the permission-denied error that
+  # subPath mounts cause on the RHEL hardened image.
+  extraConfigmapMounts:
+    - name: datasource-provisioning
+      configMap: grafana-datasource-provisioning
+      mountPath: /etc/grafana/provisioning/datasources
+      readOnly: true
+
+  # Content-hash env var for provisioning rollouts.
+  # The upstream chart processes env values through tpl(), so the template
+  # expression is evaluated at render time without modifying the vendored
+  # chart. The hash covers the management-cluster list, AWS region,
+  # dashboard provider structure, and dashboardsConfigMaps mapping — all
+  # the provisioning inputs whose changes require a Grafana pod restart.
+  # Dashboard JSON content changes are picked up by Grafana's file
+  # provisioner without a restart.
+  env:
+    PROVISIONING_CHECKSUM: '{{ include "grafana-wrapper.provisioningChecksum" . }}'
+
+  # ---------------------------------------------------------------------------
+  # Sidecar — disabled for static provisioning
+  # ---------------------------------------------------------------------------
+  # All dashboards are mounted via dashboardsConfigMaps and all datasources
+  # are provisioned via the datasource-provisioning ConfigMap.
+  # The sidecar containers (k8s-sidecar dashboard watcher, datasource init
+  # container) and curl download-dashboards init container are no longer
+  # needed.
+  sidecar:
+    dashboards:
+      enabled: false
+    datasources:
+      enabled: false

@@ -1,0 +1,41 @@
+{{- if .Values.thanos.query.enabled }}
+apiVersion: monitoring.thanos.io/v1alpha1
+kind: ThanosQuery
+metadata:
+  name: thanos-query
+  namespace: {{ include "seaplane-thanos.namespace" . }}
+  labels:
+    {{- include "seaplane-thanos.labels" . | nindent 4 }}
+  annotations:
+    {{- include "seaplane-thanos.annotations" . | nindent 4 }}
+spec:
+  # This chart owns the Thanos CRs. The operator Helm chart does not ship them.
+  {{- include "thanos.operandImage" . | nindent 2 }}
+  imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 4 }}
+  replicas: {{ .Values.thanos.query.replicas | default 2 }}
+  replicaLabels:
+    - prometheus_replica
+    - replica
+    - rule_replica
+  resourceRequirements:
+    requests:
+      cpu: {{ .Values.thanos.query.resources.requests.cpu }}
+      memory: {{ .Values.thanos.query.resources.requests.memory }}
+    limits:
+      memory: {{ .Values.thanos.query.resources.limits.memory }}
+  # Query will auto-discover stores via operator labels
+  queryFrontend:
+    {{- include "thanos.operandImage" . | nindent 4 }}
+    imagePullSecrets:
+{{ toYaml .Values.thanos.imagePullSecrets | indent 6 }}
+    replicas: {{ .Values.thanos.query.frontend.replicas | default 1 }}
+    resourceRequirements:
+      requests:
+        cpu: {{ .Values.thanos.query.frontend.resources.requests.cpu }}
+        memory: {{ .Values.thanos.query.frontend.resources.requests.memory }}
+      limits:
+        memory: {{ .Values.thanos.query.frontend.resources.limits.memory }}
+    additionalArgs:
+      - "--tracing.config="
+{{- end }}

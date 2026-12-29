@@ -1,0 +1,6 @@
+dependencies:
+- name: seaplane-operator
+  version: 0.2.0
+  repository: git+https://github.com/openshift-online/rosa-seaplane-api.git
+digest: sha256:03d4a06a9d3acf479e928883183971c55a2c5e6ff252ffb7bc4d3cf1a3a6f5b5
+generated: '2026-12-18T08:16:51.014423+00:00'

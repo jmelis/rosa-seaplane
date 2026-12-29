@@ -1,0 +1,26 @@
+apiVersion: v2
+name: thanos-operator
+description: Thanos operator and regional Thanos platform resources
+type: application
+version: 0.5.0
+appVersion: "0.1.0-alpha"
+home: https://github.com/openshift-online/rosa-seaplane
+sources:
+  - https://github.com/openshift-online/rosa-seaplane
+  - https://github.com/thanos-community/thanos-operator
+  - https://github.com/rhobs/rhobs-konflux-thanos-operator
+  - https://github.com/thanos-io/thanos
+maintainers:
+  - name: ROSA Seaplane Team
+keywords:
+  - thanos
+  - operator
+  - metrics
+  - prometheus
+  - observability
+  - rosa
+  - eks
+dependencies:
+  - name: thanos-operator
+    version: 0.1.0
+    repository: git+https://github.com/thanos-community/thanos-operator.git # Resolved by make helm-deps; keep the vendored archive committed.
