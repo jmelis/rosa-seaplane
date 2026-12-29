@@ -7,7 +7,7 @@
       }
     },
     "stage": {
-      "values": { "replicas": 2 },
+      "values": { "replicas": 3 },
       "sectors": {
         "s1": { "regions": { "us-west-2": { "mcs": 1 } } }
       }
