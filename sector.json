@@ -3,16 +3,16 @@
     "us-east-1": {
       "mcs": 3,
       "values": {
-        "chart": 1,
-        "image": "v1",
+        "chart": 2,
+        "image": "v2",
         "replicas": 5
       }
     },
     "us-west-2": {
       "mcs": 2,
       "values": {
-        "chart": 1,
-        "image": "v1",
+        "chart": 2,
+        "image": "v2",
         "replicas": 4
       }
     }
