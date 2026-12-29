@@ -94,10 +94,10 @@ repo — they are created by the account-minter in the internal repo.
 
 | Parameter Path                                          | Description                                                                                             | Created By                   |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `/infra/<env>/<region>/rc/account_id`                   | Regional cluster AWS account ID                                                                         | account-config               |
-| `/infra/<env>/<region>/<cluster_prefix>/account_id`     | Management cluster AWS account ID                                                                       | account-config               |
-| `/infra/image-registry/account_id`                      | Account ID owning the private image registry; read locally from each target account in `TARGET_REGION`. | target-account configuration |
-| `/infra/<env>/<region>/ou-path` _(RC account)_          | AWS Organizations OU path for region                                                                    | account-config               |
+| `/infra/<region>/rc/account_id`                         | Regional cluster AWS account ID                                                                         | account-config               |
+| `/infra/<region>/<cluster_prefix>/account_id`           | Management cluster AWS account ID                                                                       | account-config               |
+| `/infra/image-registry/account_id`                      | Account ID owning the private image registry. Read locally from each target account in `TARGET_REGION`. | target-account configuration |
+| `/infra/<region>/ou-path` _(RC account)_                | AWS Organizations OU path for region                                                                    | account-config               |
 | `/infra/sre-ui-alb/allowed-source-cidrs` _(RC account)_ | JSON array of CIDRs allowed to reach the SRE UI ALB in public mode.                                     | account-config               |
 
 If you need to reference a new SSM parameter in config, ensure it is first
@@ -121,60 +121,49 @@ git:
   bootstrap_revision: main
 
 aws:
-  account_id: "ssm:///infra/{{ aws_region }}/account_id"
+  account_id: "ssm:///infra/{{ aws_region }}/rc/account_id"
   management_cluster_account_id: "ssm:///infra/{{ aws_region }}/{{ cluster_prefix }}/account_id"
 
 dns:
   domain: ""
 
-terraform_common:
+terraform_tags:
   app_code: "infra"
   service_phase: "dev"
   cost_center: "000"
-  enable_bastion: false
 
-applications:
-  regional-cluster:
-    pagerduty:
-      integrationKey: "xxx"
+regional_cluster:
+  enable_bastion: false
 ```
 
 ### integration/defaults.yaml
-
-Environment-level defaults:
 
 ```yaml
 dns:
   domain: int0.rosa.devshift.org
 
-terraform_common:
+regional_cluster:
   enable_bastion: true
 ```
 
 ### integration/main/us-east-1.yaml
-
-Region deployment values:
 
 ```yaml
 provision_mcs:
   mc01: {}
 ```
 
-### cdoan-central/main/us-east-2.yaml (with overrides)
-
-Region with explicit account IDs:
+### production/s2/defaults.yaml
 
 ```yaml
-aws:
-  account_id: "754250776154"
-
-terraform_common:
-  enable_bastion: true
-
-provision_mcs:
-  mc01:
-    account_id: "910485845704"
+applications:
+  regional-cluster:
+    seaplane-api:
+      deployment:
+        replicas: 4
 ```
+
+The [us-east-1 override](production/s2/us-east-1.yaml) raises the count to five. [us-west-2](production/s2/us-west-2.yaml) inherits four.
 
 ### Configuring EC2 instance families
 
@@ -208,7 +197,7 @@ management_cluster_defaults:
 Region-level override (affects specific region):
 
 ```yaml
-# psav-central/main/us-east-1.yaml
+# integration/main/us-east-1.yaml
 regional_cluster:
   node_instance_families: ["c6i"]
 ```
