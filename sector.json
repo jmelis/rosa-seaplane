@@ -1,0 +1,13 @@
+{
+  "regions": {
+    "eu-west-1": {
+      "mcs": 2,
+      "values": {
+        "chart": 1,
+        "image": "v1",
+        "replicas": 3
+      }
+    }
+  },
+  "sector": "environment/production/s1"
+}
