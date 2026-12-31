@@ -136,17 +136,20 @@ class Tide:
         assert result["merged"]
         return result["sha"]
 
-    def nudge(self, source, branch, base, head, title):
-        self.protect(source, ["pin-verified"])
-        pr = github("POST", "pulls", base=source, head=branch, title=title)
-        number = pr["number"]
-        github("POST", f"statuses/{head}", context="pin-verified", state="success")
-        github("POST", f"issues/{number}/labels", labels=sorted(LABELS))
+    def nudge(self, source, branch, base, head, number):
+        """Only merge an independently checked nudge on the current base."""
         current = next(p for p in self.api("pulls") if p["number"] == number)
-        assert current["source"] == branch and current["target"] == source
-        assert current["headSHA"] == head and self.git("rev-parse", source) == base
-        assert (
-            LABELS.issubset(current["labels"])
-            and self.statuses(head)["pin-verified"] == "success"
-        )
+        if (
+            current["state"] != "open"
+            or current["repo"] != "demo/deploy"
+            or current["source"] != branch
+            or current["target"] != source
+            or current["baseSHA"] != base
+            or current["headSHA"] != head
+            or self.git("rev-parse", source) != base
+            or self.git("rev-parse", branch) != head
+            or not LABELS.issubset(current.get("labels") or [])
+            or self.statuses(head).get("pin-verified") != "success"
+        ):
+            return None
         return self.submit(number, head)

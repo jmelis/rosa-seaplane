@@ -16,9 +16,11 @@ created=''
 mode=()
 step=()
 approval=()
+coupled=()
 while (( $# )); do
   case "$1" in
     --dashboard) dashboard=yes ;;
+    --coupled) coupled=(--coupled) ;;
     --approval) approval=(--approval) ;;
     --step) [[ -t 0 ]] || { echo "--step requires an interactive terminal" >&2; exit 2; }
             step=(--step) ;;
@@ -30,13 +32,21 @@ while (( $# )); do
         mode+=("$source_dir")
         shift
       fi ;;
-    *) echo "Usage: $0 [--replay | --api | --from-api DIR | --suite | --scale | --busy | --overlap] [--step] [--dashboard] [--approval]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--replay | --api | --from-api DIR [--coupled] | --suite | --scale | --busy | --overlap] [--step] [--dashboard] [--approval]" >&2; exit 2 ;;
   esac
   shift
 done
 if (( ${#approval[@]} )) && [[ ${mode[0]:-} != --api && ${mode[0]:-} != --from-api ]]; then
   echo "--approval requires --api or --from-api" >&2
   exit 2
+fi
+if (( ${#coupled[@]} )) && [[ ${mode[0]:-} != --from-api ]]; then
+  echo "--coupled requires --from-api" >&2
+  exit 2
+fi
+if [[ ${mode[0]:-} == --from-api ]]; then
+  command -v oras >/dev/null || { echo "Missing ORAS CLI" >&2; exit 1; }
+  mode+=(${coupled[@]+"${coupled[@]}"})
 fi
 set -- ${mode[@]+"${mode[@]}"} ${step[@]+"${step[@]}"} ${approval[@]+"${approval[@]}"}
 for tool in helm terraform git kubectl kind openssl go python3 curl uv; do
@@ -100,6 +110,16 @@ created=yes
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s \
   --image docker.io/kindest/node@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
 test "$(kubectl config current-context)" = "kind-$cluster"
+if [[ ${mode[0]:-} == --from-api ]]; then
+  echo "Installing Tekton Pipelines v1.20.0 and an ephemeral OCI registry"
+  curl -fsSL --retry 3 https://infra.tekton.dev/tekton-releases/pipeline/previous/v1.20.0/release.yaml -o tekton.yaml
+  python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open("tekton.yaml","rb").read()).hexdigest() != "3874744ba621599aecd6680006cd1bd3aaf7a761db8f6e37d62c8ae41deee958")'
+  kubectl apply --server-side -f tekton.yaml >/dev/null
+  kubectl run lab-registry --image=docker.io/library/registry@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586 --port=5000
+  kubectl expose pod lab-registry --port=5000
+  kubectl wait --for=condition=Ready pod/lab-registry --timeout=150s
+  kubectl wait -n tekton-pipelines --for=condition=Available deployment --all --timeout=150s
+fi
 kubectl apply --server-side -f promoter/config/crd/bases/ -f promoter/test/external_crds/argoproj.io_applications.yaml >/dev/null
 kubectl wait --for=condition=Established --timeout=60s -f promoter/config/crd/bases/ -f promoter/test/external_crds/argoproj.io_applications.yaml >/dev/null
 sed -e 's/^  name: controller-configuration$/  name: promoter-controller-configuration/' \

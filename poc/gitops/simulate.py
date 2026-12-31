@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 import layout
 import yaml
 from nudge import PIN, api_tag, build
-from pipeline import pipeline
+from pipeline import RC, pipeline
 from signals import Monitor
 from tide import Tide
 
@@ -311,86 +311,144 @@ def merged(target, proposal, dry, force=False):
     return sha
 
 
-def local_nudge(checkout, base):
-    """Simulate a post-merge Konflux build and automated nudge in the test SCM."""
-    revision = run(
-        "git",
-        "-C",
-        checkout,
-        "rev-parse",
-        "--verify",
-        f"refs/heads/{SOURCE}^{{commit}}",
-    )
-    if (
-        len(
-            run("git", "-C", checkout, "rev-list", "--parents", "-n1", revision).split()
-        )
-        != 3
-    ):
-        raise ValueError(f"Expected an API merge commit at {SOURCE}")
+def render_nudge(head, pin, coupled):
+    """Check the proposed wrapper with every sector's actual overlays before merge."""
+    from pipeline import helm
+
+    for target in TARGETS:
+        tree = layout.trees(git, REPO, head, target)[0]
+        root = Path("presubmit") / target
+        root.mkdir(parents=True)
+        layout.restore(REPO, tree, root, RC, "deploy")
+        for region in layout.inventory(git, tree):
+            overlay = root / "deploy" / region / "argocd-values-regional-cluster.yaml"
+            assert "image" not in layout.api_values(git, tree, region)["app"]
+            manifests = helm(
+                root,
+                RC,
+                {"aws_region": region, "git_revision": head},
+                overlay,
+            )
+            [deployment] = [
+                d
+                for d in yaml.safe_load_all(manifests)
+                if d
+                and d["kind"] == "Deployment"
+                and d["metadata"]["name"] == "platform-api"
+            ]
+            pod = deployment["spec"]["template"]
+            assert pod["spec"]["containers"][0][
+                "image"
+            ] == "example.invalid/rosa-seaplane-api:" + api_tag(pin)
+            if coupled:
+                assert (
+                    pod["metadata"]["annotations"]["poc.example.invalid/coupled"]
+                    == "true"
+                )
+
+
+def local_nudge(checkout):
+    """Exercise the build, CI publisher, independent presubmit and external merger."""
+    import konflux
+    from tide import LABELS, github
+
+    coupled = "--coupled" in sys.argv
+    revision = konflux.checkout(checkout, coupled)
     print(f"BUILD  API merge {revision} for linux/amd64 and linux/arm64")
-    pin = build(checkout, revision, Path("oci").resolve())
-    # Replaying the same input starts just before the recorded nudge.
-    if git("ls-tree", "--name-only", base, "--", PIN):
-        recorded = git("rev-list", "--first-parent", "-1", base, "--", PIN)
-        previous = json.loads(git("show", f"{recorded}:{PIN}"))
-        if revision == previous["revision"]:
-            # Restore just the old pin. Later harness/config commits must survive.
-            git("read-tree", base)
-            previous_base = recorded + "^1"
-            if git("ls-tree", "--name-only", previous_base, "--", PIN):
-                old = git("rev-parse", previous_base + ":" + PIN)
-                git("update-index", "--cacheinfo", f"100644,{old},{PIN}")
-            else:
-                git("update-index", "--index-info", data=f"0 {'0' * 40}\t{PIN}\n")
-            base = git(
-                "commit-tree",
-                git("write-tree"),
-                "-p",
-                base,
-                "-m",
-                "Replay previous pin",
-            )
-            git("update-ref", "refs/heads/" + SOURCE, base)
-        else:
-            run(
-                "git",
-                "-C",
-                checkout,
-                "merge-base",
-                "--is-ancestor",
-                previous["revision"],
-                revision,
-            )
-    git("read-tree", base)
-    contents = blob(json.dumps(pin, indent=2) + "\n")
-    git("update-index", "--add", "--cacheinfo", f"100644,{contents},{PIN}")
-    branch = "konflux/api-" + revision[:12]
-    head = git(
-        "commit-tree", git("write-tree"), "-p", base, "-m", f"Nudge API to {revision}"
+    oci = Path("oci").resolve()
+    build(konflux.API, revision, oci)
+    # The replay-only fixture must not override the real wrapper in this run.
+    base = layout.commit(
+        git, SOURCE, "Disable recorded fixture for live build", {PIN: None}
     )
-    git("update-ref", "refs/heads/" + branch, head)
-    assert git("diff", "--name-only", base, head) == PIN
-    assert json.loads(git("show", head + ":" + PIN)) == pin
-    merged_sha = tide.nudge(SOURCE, branch, base, head, f"Nudge API to {api_tag(pin)}")
-    assert git("rev-parse", SOURCE) == merged_sha
-    print("NUDGE  simulated Tide merged the verified digest")
-    return merged_sha
+    tide.protect(SOURCE, ["pin-verified"])
+    with konflux.registry() as port:
+        digest = konflux.publish(revision, port, oci)
+        konflux.reject_job(REPO, base, port, "missing mirror")
+        konflux.mirror(revision, digest, port)
+        report = Path("push.json")
+        signed = report.read_bytes()
+        try:
+            report.write_bytes(signed + b" ")
+            konflux.reject_job(REPO, base, port, "tampered report")
+        finally:
+            report.write_bytes(signed)
+        pin = konflux.job(REPO, base, port)
+        assert pin["revision"] == revision and pin["digest"] == digest
+        proposal = pin.pop("proposal")
+        head, branch = proposal.pop("commit"), proposal["head"]
+        assert proposal["base"] == SOURCE and branch == "ci/api-" + revision[:12]
+        git("update-ref", "refs/heads/" + branch, head, "0" * 40)
+        number = github("POST", "pulls", **proposal)["number"]
+        print(f"NUDGE  CI opened local PR #{number} at {head[:8]}")
+        changes = git("diff", "--no-renames", "--name-only", base, head).splitlines()
+        for path in changes:
+            print("  EDIT ", path)
+        assert all(path.startswith(RC + "/") for path in changes)
+        assert {RC + "/values.yaml", RC + "/Chart.sources.yaml"} <= set(changes)
+        if coupled:
+            assert {
+                RC + "/Chart.yaml",
+                RC + "/Chart.lock",
+                RC + "/Chart.sources.sha256",
+            } <= set(changes)
+            assert len([p for p in changes if p.endswith(".tgz")]) == 2
+
+        # A PR with an unrelated extra change must never receive pin-verified.
+        git("read-tree", head)
+        git(
+            "update-index", "--add", "--cacheinfo", f"100644,{blob('unexpected')},extra"
+        )
+        bad = git(
+            "commit-tree", git("write-tree"), "-p", base, "-m", "Negative control"
+        )
+        konflux.reject_job(REPO, base, port, "unrelated PR edit", bad)
+        github("POST", f"issues/{number}/labels", labels=sorted(LABELS))
+        assert not tide.nudge(SOURCE, branch, base, head, number)
+        print("BLOCK  labels without pin-verified")
+        assert konflux.job(REPO, base, port, head) == pin
+        render_nudge(head, pin, coupled)
+        github("POST", f"statuses/{head}", context="pin-verified", state="success")
+        merged_sha = tide.nudge(SOURCE, branch, base, head, number)
+        assert git("rev-parse", SOURCE) == merged_sha
+        assert git("rev-parse", merged_sha + "^{tree}") == pin["tree"]
+        assert konflux.job(REPO, merged_sha, port)["unchanged"]
+        print("PASS   pin-verified, rendered API, simulated Tide and duplicate event")
+    return merged_sha, pin
 
 
-def api_wave(dry, started=None):
+def api_wave(dry, started=None, pin=None):
     seed = git("rev-parse", dry + "^1")
-    assert git("diff", "--name-only", seed, dry) == PIN
-    pin = json.loads(git("show", f"{dry}:{PIN}"))
+    replay = pin is None
+    if replay:
+        assert git("diff", "--name-only", seed, dry) == PIN
+        pin = json.loads(git("show", f"{dry}:{PIN}"))
     tag = api_tag(pin)
     print(f"API    {tag}")
     print(f"NUDGE  Seaplane merge {dry}")
     active = promote(seed, dry, started)
     for target, sha in active.items():
+        before = layout.trees(git, REPO, seed, target)[0]
+        if not replay:
+            assert not git(
+                "diff",
+                "--name-only",
+                before,
+                sha,
+                "--",
+                ".",
+                ":(exclude)hydrator.metadata",
+                ":(exclude)" + RC,
+            )
+            wrapper = yaml.safe_load(git("show", f"{sha}:{RC}/values.yaml"))
+            assert wrapper["seaplane-api"]["app"]["image"]["tag"] == tag
+            assert git("rev-parse", f"{sha}:{RC}") == git(
+                "rev-parse", f"{layout.runtime(git, dry)}:{RC}"
+            )
+            continue
         for region in layout.inventory(git, sha):
             values = layout.api_values(git, sha, region)
             assert values["app"]["image"]["tag"] == tag
-            before = layout.trees(git, REPO, seed, target)[0]
             paths = git(
                 "diff", "--name-only", before, sha, "--", f"deploy/{region}"
             ).splitlines()
@@ -478,8 +536,8 @@ def main():
         return scenarios.execute(sys.modules[__name__], base)
     if "--from-api" in sys.argv:
         started = time.monotonic()
-        dry = local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]), base)
-        return api_wave(dry, started)
+        dry, pin = local_nudge(Path(sys.argv[sys.argv.index("--from-api") + 1]))
+        return api_wave(dry, started, pin)
     if "--api" in sys.argv:
         pin = git("show", base + ":" + PIN) + "\n"
         layout.commit(git, SOURCE, "Before recorded nudge", {PIN: None})

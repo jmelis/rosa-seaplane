@@ -116,26 +116,25 @@ def through_secret(cluster, annotations):
     return fields
 
 
-def helm(root, chart, values, annotations, overlay):
+def helm(root, chart, annotations, overlay):
     region = annotations["aws_region"]
-    tag = values["image"]
-    settings = {
-        "image": {"registry": "example.invalid", "tag": tag},
-        "deployment": {"replicas": values["replicas"]},
-    }
-    release = f"demo-v{values['chart']}"
+    defaults = yaml.safe_load((root / chart / "values.yaml").read_text())
+    if chart == RC:
+        values = yaml.safe_load(overlay.read_text())["seaplane-api"]
+        api = defaults["seaplane-api"]
+        tag = values["app"].get("image", {}).get("tag", api["app"]["image"]["tag"])
+        replicas = values.get("deployment", {}).get(
+            "replicas", api["deployment"]["replicas"]
+        )
+    else:
+        kube = defaults["kube-applier"]["kubeApplier"]
+        tag = kube["image"]["tag"]
+        replicas = kube["deployment"]["replicas"]
+    release = "demo-v2"
     options = {"global": annotations}
     if chart == RC:
         options["seaplane-api"] = {
-            "app": {
-                "image": settings["image"],
-                "args": {
-                    "logLevel": values.get("logLevel", "info"),
-                    "logFormat": values.get("logFormat", "json"),
-                },
-            },
-            "serviceAccount": {"annotations": {"poc.example.invalid/chart": release}},
-            "deployment": settings["deployment"],
+            "app": {"image": {"registry": "example.invalid"}},
             "authz": {
                 "tables": dict.fromkeys(("policies", "global", "regional"), "demo")
             },
@@ -153,7 +152,9 @@ def helm(root, chart, values, annotations, overlay):
             },
         }
     else:
-        options["kube-applier"] = {"kubeApplier": settings}
+        options["kube-applier"] = {
+            "kubeApplier": {"image": {"registry": "example.invalid"}}
+        }
 
     manifests = subprocess.run(
         [
@@ -173,8 +174,7 @@ def helm(root, chart, values, annotations, overlay):
         timeout=30,
     ).stdout
     assert "kind: Deployment" in manifests
-    assert release in manifests
-    assert f"replicas: {values['replicas']}\n" in manifests
+    assert f"replicas: {replicas}\n" in manifests
     image = "rosa-seaplane-api" if chart == RC else "rosa-seaplane-kube-applier"
     assert f'example.invalid/{image}:{tag}"' in manifests
     return manifests
@@ -265,29 +265,7 @@ def pipeline(
             annotations, infra = planned
             if evidence is not None:
                 annotations = through_secret(cluster, annotations)
-            values = yaml.safe_load(overlay.read_text())
-            base = yaml.safe_load((root / chart / "values.yaml").read_text())
-            if chart == RC:
-                api = values["seaplane-api"]
-                app = api["app"]
-                tag = app.get("image", base["seaplane-api"]["app"]["image"])["tag"]
-                replicas = api.get("deployment", {}).get(
-                    "replicas", base["seaplane-api"]["deployment"]["replicas"]
-                )
-                args = app.get("args", {})
-            else:
-                tag = base["kube-applier"]["kubeApplier"]["image"]["tag"]
-                replicas, args = (
-                    base["kube-applier"]["kubeApplier"]["deployment"]["replicas"],
-                    {},
-                )
-            rendered = helm(
-                root,
-                chart,
-                {"image": tag, "replicas": replicas, "chart": 2, **args},
-                annotations,
-                overlay,
-            )
+            rendered = helm(root, chart, annotations, overlay)
             if evidence is not None:
                 if chart == RC and "zone" in annotations:
                     assert "zone-blue" in rendered

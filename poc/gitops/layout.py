@@ -158,7 +158,7 @@ def trees(git, repo, dry, target):
     name = target.removeprefix("environment/")
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
-        restore(repo, dry, root, "config")
+        restore(repo, dry, root, "config", "argocd/config")
         config = root / "config"
         route = render.promotion_route(config)
         overrides = {}
@@ -179,7 +179,7 @@ def trees(git, repo, dry, target):
             render.render_deploy(
                 config,
                 root / "deploy",
-                Path(__file__).resolve().parents[2] / "argocd/config",
+                root / "argocd/config",
                 route,
                 name,
                 overrides=overrides,

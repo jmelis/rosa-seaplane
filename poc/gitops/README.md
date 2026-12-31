@@ -19,7 +19,7 @@ The simulator runs against a disposable local copy. Any branches published on th
 
 ## Try the dashboard
 
-Start in a full checkout of the `gitops-poc-main` branch. Use Bash, uv with Python 3.13+, Git, Go 1.27 or toolchain auto-download, Terraform 1.5+, Helm, OpenSSL, curl, kubectl, kind and running Podman or Docker. The dashboard also needs Node.js, npm and an amd64 or arm64 kind node. The first run downloads pinned Promoter source, Go modules, the kind node image and, for the dashboard, UI dependencies and the extension API image. Allow time for compilation. The runner needs loopback ports 3333, 19000 and 19001. The dashboard adds 8080. Run one experiment at a time.
+Start in a full checkout of the `gitops-poc-main` branch. Use Bash, uv with Python 3.13+, Git, Go 1.27 or toolchain auto-download, Terraform 1.5+, Helm, OpenSSL, curl, kubectl, kind and running Podman or Docker. The full API path also needs the ORAS CLI (tested with 1.4.0) and access to the pinned Tekton release and lab images. The dashboard also needs Node.js, npm and an amd64 or arm64 kind node. The first run downloads pinned Promoter source, Go modules, the kind node image and, for the dashboard, UI dependencies and the extension API image. Allow time for compilation. The runner needs loopback ports 3333, 19000 and 19001. The dashboard adds 8080. Run one experiment at a time.
 
 ```bash
 # Omit this export for Docker.
@@ -44,13 +44,28 @@ For the complete API path with one explicit approval before stage, use the examp
 ./poc/gitops/run.sh --from-api ../rosa-seaplane-api --approval --dashboard --step
 ```
 
-Omit `--approval` to exercise fully automatic promotion. Both `--api` and `--from-api` accept this option. With `--step`, type `approve` and the displayed proposal SHA when prompted. Without `--step` the same gate receives a simulated decision. With `--from-api`, the nudge has its own check named `pin-verified`. The local worker supplies nudge labels after the digest-only diff check. The sector PRs use Promoter's order and policy checks.
+Omit `--approval` to exercise fully automatic promotion. Both `--api` and `--from-api` accept this option. With `--step`, type `approve` and the displayed proposal SHA when prompted. Without `--step` the same gate receives a simulated decision. With `--from-api`, the nudge has its own check named `pin-verified`. The local merger refuses a labeled PR until this check succeeds on its current head. The sector PRs use Promoter's order and policy checks.
+
+Run the coupled case with the same trusted sibling checkout.
+
+```bash
+./poc/gitops/run.sh --from-api ../rosa-seaplane-api --coupled --approval
+```
+
+This creates a temporary two-parent API merge that bumps the chart patch version and adds a pod annotation. It never writes to the sibling checkout. The presubmit verifies the annotation on the resulting Deployment. Both API cases use the same job.
+
+1. [Replay the push](konflux.py) from a trusted local API branch. The driver validates the [API push template](https://github.com/jmelis/rosa-seaplane-api/blob/44d7a40689777e33e10d1b0e69f6572ed9649137/.tekton/rosa-seaplane-api-push.yaml), maps `main` to `gitops-poc-main` and reuses four checked result expressions. It never installs tasks from that repository.
+2. [Cross-compile](nudge.py) two Go binaries on the host. A [two-task Tekton PipelineRun](konflux.yaml) checks the source commit object and publishes the OCI index from the Linux amd64 and arm64 manifests. ORAS copies the index by digest between build and deployment repositories in a disposable registry. A throwaway key signs the completed PipelineRun JSON to model a trusted event. The deployment tag must resolve to the published digest.
+3. The [CI job](../../ci/konflux_nudge.py) authenticates the report, checks the push, source ancestry, registry manifests, configs and layers, updates the actual API wrapper and runs the same packager as `make helm-deps`. Standard output describes the proposed commit and PR. The lab publisher creates the branch and PR on the local SCM. A second invocation with `--verify HEAD_SHA` reproduces the tree from the trusted base. The lab renders all RC overlays before posting `pin-verified`.
+4. The test rejects an absent mirror tag, tampered report, extra PR file and labels without a check. A duplicate after merge must return `unchanged`. Inspect the `BUILD`, `NUDGE`, `EDIT`, `BLOCK` and `MERGE` lines. The temporary Git, registry and signing data disappear at shutdown.
+
+Only use trusted input repositories. The lab compiles source and renders Helm templates. This exercise omits hosted Pipelines as Code, the tenant Buildah tasks and base images, vulnerability scans, Tekton Chains, release policy, real credentials and Prow registration. The local signature authenticates a test report. Production needs a trusted adapter for actual build provenance and release events. No production trust root or publishing credentials are configured here.
 
 ## Choose a run
 
 | Command after `./poc/gitops/run.sh` | What runs                                                                                                                                                                                                                                 |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--from-api ../rosa-seaplane-api`   | Read the trusted sibling repo's local `gitops-poc-main` merge commit, build the API and submit a simulated Konflux nudge.                                                                                                                 |
+| `--from-api ../rosa-seaplane-api`   | Read the trusted sibling repo's local `gitops-poc-main` merge commit, build the API and open a CI nudge. Add `--coupled` to exercise a chart update.                                                                                      |
 | `--api`                             | Recreate the recorded pin commit locally. Only `--from-api` builds the image and runs the nudge PR and `pin-verified` check.                                                                                                              |
 | `--replay`                          | Replay the old image, chart marker annotation and stage replica changes on the new YAML tree. With no arguments, create equivalent temporary changes.                                                                                     |
 | `--overlap`                         | Exercise approval, replacement, interrupted soak, hold, force and roll-forward recovery.                                                                                                                                                  |
@@ -77,8 +92,8 @@ Both scale modes use four production sectors of ten regions each, one RC and one
 
 ## What the simulation actually builds
 
-- [The API builder](nudge.py) compiles Linux amd64 and arm64 binaries and creates a scratch OCI index with the source revision and title. The nudge changes only `poc/gitops/api-pin.json`. Repeating the same merge restores the prior pin in the temporary repo while retaining later Seaplane changes. Go toolchain differences can change the digest. The production registry, base images, signing and scanning are excluded.
-- [The builder](layout.py) reads the selected source commit and runs [the repository renderer](../../scripts/render.py) for each sector. It applies the simulated API pin as a global overlay. The base renderer command above omits this simulated nudge. A proposal compares all runtime blobs and generated files, excluding the source metadata. An unchanged payload gets a Git note and no PR.
+- The full API path changes `values.yaml` and `Chart.sources.yaml`. A chart version change also updates the dependency, lock, vendored archive and checksum. Go toolchain differences can change the digest.
+- [The builder](layout.py) reads the selected source commit and runs [the repository renderer](../../scripts/render.py) for each sector. Only the older fixture runs use the recorded `api-pin.json` overlay. Both `--from-api` cases exclude it and take the pin directly from the promoted wrapper. A proposal compares all runtime blobs and generated files, excluding the source metadata. An unchanged payload gets a Git note and no PR.
 - [The pipeline](pipeline.py) runs Terraform validate and plan against explicitly allowed, resource-free fixture programs. In the definition suite, it writes planned annotations to synthetic Secrets in kind, reads them back and reads the merged target’s regional inputs and renders its vendored Helm charts using the generated RC and MC overlays. The fixture consumes selected Terraform fields and synthetic bootstrap values. It compares planned outputs and workload manifests with the previous version. The definition suite injects apply failure after the plan. API and replay modes inject a plan failure. No plan is applied and Helm output is discarded.
 - Synthetic Application records provide health and revision to the real `ArgoCDCommitStatus` controller. The harness independently verifies member inventory. Control, scale and value-only experiments skip per-member Terraform and Helm work. [The monitor](signals.py) evaluates synthetic per-member samples with an accelerated clock. Live Argo CD reconciliation and Prometheus queries are excluded.
 - The example PRs on the public forks were made by a one-off driver during an earlier experiment. Current runs are entirely local. Only `--from-api` prints `TIMING`. It measures local API input to simulated readiness. The real source-merge-to-ready objective still requires measurements from a live pipeline.
